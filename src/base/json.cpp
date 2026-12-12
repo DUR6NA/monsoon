@@ -1,3 +1,4 @@
+#include <charconv>
 #include "base/json.hpp"
 
 #include <cmath>
@@ -281,8 +282,8 @@ void Json::dump_to(std::string& out, int indent, int depth) const {
                 std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(d));
                 out += buf;
             } else {
-                std::snprintf(buf, sizeof(buf), "%.17g", d);
-                out += buf;
+                auto r = std::to_chars(buf, buf + sizeof(buf), d);  // shortest form that round-trips
+                out.append(buf, r.ptr);
             }
             break;
         }

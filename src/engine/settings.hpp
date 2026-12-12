@@ -86,6 +86,7 @@ struct Settings {
     bool peer_turnover = true;          // replace idle peers with fresh ones when slow
     bool watch_folder_enabled = false;
     std::string watch_folder;
+    bool agent_access = true;           // AI agents may manage torrents over MCP (`monsoon mcp`, same user only)
 
     // Interface
     std::string theme = "system";       // "system", "dark", "light"

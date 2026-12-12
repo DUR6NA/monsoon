@@ -28,7 +28,7 @@ public:
     void resume(const engine::TorrentId& id) override;
     void force_start(const engine::TorrentId& id) override;
     void recheck(const engine::TorrentId& id) override;
-    void reannounce(const engine::TorrentId& id) override {}
+    void reannounce(const engine::TorrentId&) override {}
     void pause_all() override;
     void resume_all() override;
     void queue_move(const engine::TorrentId&, int) override {}

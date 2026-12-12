@@ -458,6 +458,7 @@ void Torrent::recheck() {
 }
 
 void Torrent::remove(bool delete_files, std::function<void()> done) {
+    removing_ = true;
     stop_networking(false);
     for (auto& [k, p] : peers_) p->disconnect("removed");
     sweep_peers();
@@ -738,7 +739,7 @@ void Torrent::on_block(Peer& p, wire::BlockRef b, ByteSpan data, bool requested)
     Bytes block(data.begin(), data.end());
     auto alive = session_.alive_token();
     session_.disk().async_write(storage_, b.piece, b.block * wire::block_size, std::move(block), [this, alive, b](Error e) {
-        if (!*alive) return;
+        if (!*alive || removing_) return;
         if (e) {
             picker_.mark_write_failed(b);
             set_error("Couldn't write to disk: " + e.message(), true);

@@ -42,7 +42,10 @@ public:
     void set_tab(InspectorTab t) { tab_ = t; }
     void set_filter(Filter f) { filter_ = f; }
     void open_add_dialog(std::string source);
-    void open_settings() { page_ = Page::settings; }
+    void open_settings(int section = -1) {
+        page_ = Page::settings;
+        if (section >= 0) settings_section_ = section;
+    }
     bool dark() const { return dark_; }
 
     // Platform hooks (set by main).

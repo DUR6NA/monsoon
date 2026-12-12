@@ -167,6 +167,7 @@ Session::Session(SessionOptions opts) : opts_(std::move(opts)) {
 
 Session::~Session() {
     if (loop_) {
+        MN_INFO("session", "shutting down");
         // Save everything and stop trackers politely before shutting down.
         std::mutex m;
         std::condition_variable cv;
@@ -188,6 +189,9 @@ Session::~Session() {
         loop_->post([this] {
             loop_->add_timer(std::chrono::milliseconds(1500), [this] {
                 *alive_ = false;
+                for (auto& [cid, w] : connecting_)
+                    if (auto s = w.lock(); s && *s) (*s)->close();  // aborts the connect, freeing its callback
+                connecting_.clear();
                 pending_.clear();
                 torrents_.clear();
                 impl_->dht4.reset();
@@ -209,6 +213,7 @@ Session::~Session() {
         if (thread_.joinable()) thread_.join();
         disk_.reset();
         loop_.reset();
+        MN_INFO("session", "stopped");
     }
 }
 
@@ -500,18 +505,22 @@ bool Session::connect_peer(Torrent& t, const Endpoint& ep, PeerSource source, bo
     TorrentId tid = t.id();
     auto shared = std::make_shared<std::unique_ptr<net::TcpSocket>>(std::move(sock));
     auto done = std::make_shared<bool>(false);
-    u64 timer = loop_->add_timer(std::chrono::seconds(10), [this, shared, done, tid, ep, alive = alive_] {
+    u64 cid = ++next_connect_;
+    connecting_[cid] = shared;
+    u64 timer = loop_->add_timer(std::chrono::seconds(10), [this, shared, done, tid, ep, cid, alive = alive_] {
         if (!*alive || *done) return;
         *done = true;
         --half_open_;
+        connecting_.erase(cid);
         (*shared)->close();
         if (Torrent* tt = find(tid)) tt->on_connect_failed(ep, FailReason::timeout);
         loop_->post([shared] {});  // release the socket after its callback fires
     });
-    raw->connect(ep, [this, shared, done, timer, tid, ep, source, encrypt, alive = alive_](Error e) {
+    raw->connect(ep, [this, shared, done, timer, tid, ep, source, encrypt, cid, alive = alive_](Error e) {
         if (!*alive || *done) return;
         *done = true;
         --half_open_;
+        connecting_.erase(cid);
         loop_->cancel_timer(timer);
         Torrent* tt = find(tid);
         if (e) {
@@ -1207,6 +1216,7 @@ void Session::remove_on_loop(const TorrentId& id, bool delete_files) {
     }
     keep->remove(delete_files, [keep] {});
     queue_dirty_ = true;
+    request_publish();
 }
 
 Torrent* Session::find(const TorrentId& id) {
@@ -1219,6 +1229,7 @@ void Session::with_torrent(const TorrentId& id, std::function<void(Torrent&)> fn
         if (Torrent* t = find(id)) {
             fn(*t);
             save_resume(*t);
+            request_publish();
         }
     });
 }

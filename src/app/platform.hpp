@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "base/error.hpp"
@@ -27,6 +28,48 @@ private:
     explicit SingleInstance(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };
+
+// Local control channel for agents (MCP). Messages are newline-delimited; the
+// server answers every line with exactly one line (empty for notifications), so
+// clients can work strictly request/response. Only processes running as the
+// same user can connect: a per-user ACL on Windows, a peer UID check on Linux.
+class ControlServer {
+public:
+    using Handler = std::function<std::string(std::string_view line)>;
+    // Returns nullptr (and fills `error`) if the channel couldn't be created,
+    // e.g. because another Monsoon instance already serves it.
+    static std::unique_ptr<ControlServer> start(Handler handler, std::string& error);
+    ~ControlServer();
+
+    struct Impl;
+
+private:
+    explicit ControlServer(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+class ControlConnection {
+public:
+    static std::unique_ptr<ControlConnection> connect();
+    ~ControlConnection();
+    // Sends one line (a newline is appended) and returns the one-line reply.
+    bool request(std::string_view line, std::string& reply);
+
+    struct Impl;
+
+private:
+    explicit ControlConnection(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+// Raw stdio for the `monsoon mcp` bridge (works in the GUI-subsystem build).
+bool stdin_read_line(std::string& line);
+bool stdout_write(std::string_view data);
+
+// Starts a program fully detached (no inherited handles, own session).
+bool spawn_detached(const std::string& exe, const std::vector<std::string>& args);
+// False on Linux without X11/Wayland (servers): use --headless there.
+bool has_display();
 
 // Registers Monsoon as a handler for magnet: links and .torrent files for the
 // current user (no admin rights). Returns a message describing what happened.

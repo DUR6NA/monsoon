@@ -5,10 +5,17 @@
 //   monsoon --screenshot out.png [--size 1360x860] [--scale 1] [--theme light|dark]
 //           [--select N] [--tab overview|health|peers|trackers|files] [--filter all|downloading|...]
 //           [--settings] [--add] [--frames N] [--backend auto|gpu|gl]
+//   monsoon mcp                            MCP server on stdio for AI agents (bridges to the
+//                                          running app, starting it minimized if needed)
+//   monsoon --headless                     engine + agent channel, no window (servers)
+//   monsoon --minimized                    start with the window minimized
+//   monsoon --quit                         ask the running Monsoon to exit
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -16,10 +23,12 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "app/app.hpp"
 #include "app/demo.hpp"
+#include "app/mcp.hpp"
 #include "app/platform.hpp"
 #include "base/log.hpp"
 #include "base/strings.hpp"
@@ -33,6 +42,9 @@
 #ifdef _WIN32
 #include <dwmapi.h>
 #include <windows.h>
+#else
+#include <signal.h>
+#include <time.h>
 #endif
 
 namespace mn::app {
@@ -54,6 +66,7 @@ struct Options {
     std::string tab;
     std::string filter;
     bool settings = false;
+    int settings_section = -1;
     bool add = false;
     int frames = 45;  // lets enter animations settle before a screenshot
     gfx::Backend backend = gfx::Backend::automatic;
@@ -64,6 +77,9 @@ struct Options {
     std::string download_dir;
     i64 limit_kbps = 0;
     double wait = 0;
+    bool service = false;    // --headless
+    bool minimized = false;
+    bool quit = false;
 };
 
 Options parse_args(int argc, char** argv) {
@@ -85,7 +101,10 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--select") o.select = std::atoi(next().c_str());
         else if (a == "--tab") o.tab = next();
         else if (a == "--filter") o.filter = next();
-        else if (a == "--settings") o.settings = true;
+        else if (a == "--settings") {
+            o.settings = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') o.settings_section = std::atoi(argv[++i]);
+        }
         else if (a == "--add") o.add = true;
         else if (a == "--frames") o.frames = std::max(1, std::atoi(next().c_str()));
         else if (a == "--engine") o.engine = true;
@@ -93,6 +112,9 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--download-dir") o.download_dir = next();
         else if (a == "--limit") o.limit_kbps = std::atoll(next().c_str());
         else if (a == "--wait") o.wait = std::atof(next().c_str());
+        else if (a == "--headless") o.service = true;
+        else if (a == "--minimized") o.minimized = true;
+        else if (a == "--quit") o.quit = true;
         else if (a == "--backend") {
             std::string b = next();
             o.backend = b == "gl" ? gfx::Backend::opengl : b == "gpu" ? gfx::Backend::sdl_gpu : gfx::Backend::automatic;
@@ -205,10 +227,165 @@ Window create_window(const char* title, int w, int h, bool hidden, gfx::Backend 
     return attempt(gfx::Backend::opengl);
 }
 
+std::unique_ptr<engine::Client> make_client(const Options& opt, std::string& err) {
+    if (!opt.state.empty() || !opt.download_dir.empty())
+        return engine::make_session_client(opt.state.empty() ? app::state_dir() : opt.state,
+                                           opt.download_dir.empty() ? app::default_download_dir() : opt.download_dir, err);
+    return app::make_engine_client(app::state_dir(), err);
+}
+
+bool wants_quit(const std::vector<std::string>& args) {
+    for (const auto& a : args)
+        if (a == "--quit") return true;
+    return false;
+}
+
+// Serves MCP for the running app (or this process, in --headless mode).
+struct AgentChannel {
+    std::unique_ptr<app::McpServer> mcp;
+    std::unique_ptr<app::ControlServer> server;
+    void start(engine::Client& client) {
+        mcp = std::make_unique<app::McpServer>(client);
+        std::string err;
+        app::McpServer* m = mcp.get();
+        server = app::ControlServer::start([m](std::string_view line) { return m->handle(line); }, err);
+        if (!server) MN_WARN("app", "agent channel unavailable: {}", err);
+    }
+    ~AgentChannel() {
+        server.reset();  // joins connection threads before the MCP server goes
+        mcp.reset();
+    }
+};
+
+// `monsoon mcp`: newline-delimited JSON-RPC between stdio and the app.
+int run_mcp_bridge() {
+    auto connect = []() -> std::unique_ptr<app::ControlConnection> {
+        if (auto c = app::ControlConnection::connect()) return c;
+        if (!app::spawn_detached(app::executable_path(), {app::has_display() ? "--minimized" : "--headless"})) return nullptr;
+        for (int i = 0; i < 200; ++i) {  // the engine takes a moment to load
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (auto c = app::ControlConnection::connect()) return c;
+        }
+        return nullptr;
+    };
+    std::unique_ptr<app::ControlConnection> conn;
+    std::string line, reply;
+    while (app::stdin_read_line(line)) {
+        if (trim(line).empty()) continue;
+        bool sent = false;
+        for (int attempt = 0; attempt < 2 && !sent; ++attempt) {
+            if (!conn) conn = connect();
+            if (!conn) break;
+            sent = conn->request(line, reply);
+            if (!sent) conn.reset();  // Monsoon restarted or closed: reconnect once
+        }
+        if (!sent) {
+            reply.clear();
+            auto msg = Json::parse(line);
+            if (msg && msg->is_object() && msg->find("id") && msg->find("method")) {
+                Json r = Json::object();
+                r.set("jsonrpc", "2.0");
+                r.set("id", *msg->find("id"));
+                Json e = Json::object();
+                e.set("code", -32000);
+                e.set("message", "Monsoon isn't running and couldn't be started.");
+                r.set("error", std::move(e));
+                reply = r.dump(-1);
+            }
+        }
+        if (!reply.empty() && !app::stdout_write(reply + "\n")) break;
+    }
+    return 0;
+}
+
+std::atomic<bool> g_stop{false};
+
+#ifdef _WIN32
+BOOL WINAPI on_console_ctrl(DWORD) {
+    g_stop = true;
+    return TRUE;
+}
+#endif
+
+// `monsoon --headless`: the engine and the agent channel, without a window.
+int run_service(const Options& opt) {
+#ifndef _WIN32
+    sigset_t sigs;
+    sigemptyset(&sigs);
+    sigaddset(&sigs, SIGINT);
+    sigaddset(&sigs, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &sigs, nullptr);  // before any thread starts
+#else
+    SetConsoleCtrlHandler(on_console_ctrl, TRUE);
+#endif
+    std::atomic<engine::Client*> live{nullptr};
+    auto instance = app::SingleInstance::acquire(opt.inputs, [&live](std::vector<std::string> args) {
+        if (wants_quit(args)) {
+            g_stop = true;
+            return;
+        }
+        if (engine::Client* c = live.load())
+            for (const auto& a : args)
+                if (!a.empty() && a[0] != '-') {
+                    engine::AddRequest req;
+                    req.source = a;
+                    c->add(req);
+                }
+    });
+    if (!instance) {
+        std::fprintf(stderr, "Monsoon is already running; passed the arguments to it.\n");
+        return 0;
+    }
+    std::string err;
+    auto client = make_client(opt, err);
+    if (!client) {
+        std::fprintf(stderr, "Monsoon couldn't start its engine: %s\n", err.c_str());
+        return 1;
+    }
+    if (opt.limit_kbps > 0) {
+        auto st = client->settings();
+        st.down_limit = opt.limit_kbps * 1024;
+        client->apply_settings(st);
+    }
+    for (const auto& in : opt.inputs) {
+        engine::AddRequest req;
+        req.source = in;
+        if (Error e = client->add(req)) std::fprintf(stderr, "Couldn't add %s: %s\n", in.c_str(), e.message().c_str());
+    }
+    live = client.get();
+    {
+        AgentChannel agents;
+        agents.start(*client);
+        std::fprintf(stderr, "Monsoon is running without a window. Agents connect with \"monsoon mcp\"; stop with Ctrl+C or \"monsoon --quit\".\n");
+        while (!g_stop) {
+#ifndef _WIN32
+            timespec ts{0, 250'000'000};
+            if (sigtimedwait(&sigs, nullptr, &ts) > 0) g_stop = true;
+#else
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+#endif
+        }
+        std::fprintf(stderr, "Stopping...\n");
+    }
+    live = nullptr;
+    client.reset();
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "mcp") == 0) return run_mcp_bridge();
     Options opt = parse_args(argc, argv);
+    if (opt.quit) {
+        // Nothing running means nothing to do; otherwise the instance receives --quit.
+        app::SingleInstance::acquire({"--quit"}, nullptr);
+        return 0;
+    }
+    if (opt.service) {
+        log::set_stderr(true);
+        return run_service(opt);
+    }
     bool headless = !opt.screenshot.empty();
     if (headless && !opt.engine) opt.demo = true;
     log::set_stderr(true);
@@ -218,6 +395,12 @@ int main(int argc, char** argv) {
     if (!headless && !opt.demo) {
         // Arguments from later launches (e.g. a magnet clicked in a browser) arrive here.
         instance = app::SingleInstance::acquire(opt.inputs, [](std::vector<std::string> args) {
+            if (wants_quit(args)) {
+                SDL_Event e{};
+                e.type = SDL_EVENT_QUIT;
+                SDL_PushEvent(&e);
+                return;
+            }
             g_main.post([args = std::move(args)] {
                 if (g_app) g_app->open_inputs(args);
             });
@@ -266,17 +449,16 @@ int main(int argc, char** argv) {
         client = std::move(d);
     } else {
         std::string err;
-        if (!opt.state.empty() || !opt.download_dir.empty())
-            client = engine::make_session_client(opt.state.empty() ? app::state_dir() : opt.state,
-                                                 opt.download_dir.empty() ? app::default_download_dir() : opt.download_dir, err);
-        else
-            client = app::make_engine_client(app::state_dir(), err);
+        client = make_client(opt, err);
         if (!client) {
             std::fprintf(stderr, "Monsoon couldn't start its engine: %s\n", err.c_str());
             SDL_Quit();
             return 1;
         }
     }
+    // Agents (MCP) talk to the same engine the window shows.
+    AgentChannel agents;
+    if (instance) agents.start(*client);
     client->set_snapshot_listener([] {
         SDL_Event e{};
         e.type = g_main.wake_event;
@@ -353,7 +535,7 @@ int main(int argc, char** argv) {
     else if (opt.tab == "peers") application.set_tab(app::InspectorTab::peers);
     else if (opt.tab == "trackers") application.set_tab(app::InspectorTab::trackers);
     else if (opt.tab == "files") application.set_tab(app::InspectorTab::files);
-    if (opt.settings) application.open_settings();
+    if (opt.settings) application.open_settings(opt.settings_section);
     if (opt.add) application.open_add_dialog("magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056&dn=Cosmos+Laundromat");
     if (headless && opt.engine) {
         // Test captures: apply the rate cap and add inputs directly.
@@ -376,6 +558,7 @@ int main(int argc, char** argv) {
     if (!headless) {
         style_native_titlebar(window, application.dark(), application.dark() ? ui::Theme::make_dark().c.bg : ui::Theme::make_light().c.bg);
         SDL_ShowWindow(window);
+        if (opt.minimized) SDL_MinimizeWindow(window);
     }
 
     SDL_Cursor* cursors[6] = {
@@ -550,6 +733,8 @@ int main(int argc, char** argv) {
     }
     g_app = nullptr;
     for (auto* c : cursors) SDL_DestroyCursor(c);
+    agents.server.reset();
+    agents.mcp.reset();
     client.reset();
     win.renderer.reset();
     SDL_DestroyWindow(window);

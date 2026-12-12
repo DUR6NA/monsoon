@@ -3,7 +3,11 @@
 #include <SDL3/SDL.h>
 
 #include <atomic>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <list>
+#include <mutex>
 #include <thread>
 
 #include "base/encoding.hpp"
@@ -13,15 +17,21 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#pragma comment(lib, "advapi32.lib")
 #else
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
 #endif
 
 namespace mn::app {
@@ -153,6 +163,12 @@ struct SingleInstance::Impl {
             if (FD_ISSET(wake[0], &set)) return;
             int c = accept(fd, nullptr, nullptr);
             if (c < 0) continue;
+            ucred cr{};
+            socklen_t crl = sizeof(cr);
+            if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &crl) != 0 || cr.uid != getuid()) {
+                close(c);
+                continue;
+            }
             std::string data;
             char buf[4096];
             ssize_t n;
@@ -206,6 +222,596 @@ std::unique_ptr<SingleInstance> SingleInstance::acquire(const std::vector<std::s
 
 SingleInstance::SingleInstance(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 SingleInstance::~SingleInstance() = default;
+
+// ---------------------------------------------------------------------------
+// Control channel (agents / MCP)
+// ---------------------------------------------------------------------------
+namespace {
+constexpr size_t kMaxLine = 16u << 20;
+
+// Splits complete lines out of `buf`, answering each through `handler`.
+template <class WriteFn>
+bool drain_lines(std::string& buf, const ControlServer::Handler& handler, WriteFn&& write_all) {
+    size_t nl;
+    while ((nl = buf.find('\n')) != std::string::npos) {
+        std::string_view line(buf.data(), nl);
+        std::string reply = trim(line).empty() ? std::string() : handler(line);
+        buf.erase(0, nl + 1);
+        reply += '\n';
+        if (!write_all(reply)) return false;
+    }
+    return buf.size() <= kMaxLine;
+}
+}  // namespace
+
+#ifdef _WIN32
+
+namespace {
+std::wstring control_pipe_name() {
+    wchar_t user[256];
+    DWORD ulen = 256;
+    if (!GetUserNameW(user, &ulen)) wcscpy_s(user, L"user");
+    return std::wstring(L"\\\\.\\pipe\\Monsoon-") + user + L"-control";
+}
+
+std::vector<unsigned char> token_user(HANDLE process) {
+    std::vector<unsigned char> buf;
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &tok)) return buf;
+    DWORD len = 0;
+    GetTokenInformation(tok, TokenUser, nullptr, 0, &len);
+    buf.resize(len);
+    if (!len || !GetTokenInformation(tok, TokenUser, buf.data(), len, &len)) buf.clear();
+    CloseHandle(tok);
+    return buf;
+}
+
+// A security descriptor that lets only the current user (and SYSTEM) in.
+struct UserOnlySecurity {
+    SECURITY_ATTRIBUTES sa{};
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    UserOnlySecurity() {
+        auto user = token_user(GetCurrentProcess());
+        LPWSTR sid = nullptr;
+        if (user.empty() || !ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &sid)) return;
+        std::wstring sddl = L"D:P(A;;GA;;;" + std::wstring(sid) + L")(A;;GA;;;SY)";
+        LocalFree(sid);
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) return;
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = sd;
+        sa.bInheritHandle = FALSE;
+    }
+    ~UserOnlySecurity() {
+        if (sd) LocalFree(sd);
+    }
+    UserOnlySecurity(const UserOnlySecurity&) = delete;
+    UserOnlySecurity& operator=(const UserOnlySecurity&) = delete;
+};
+
+// Overlapped I/O that gives up as soon as `stop` is signalled.
+bool pipe_io(HANDLE h, HANDLE stop, bool write, void* data, DWORD len, DWORD& done) {
+    done = 0;
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ov.hEvent) return false;
+    BOOL ok = write ? WriteFile(h, data, len, nullptr, &ov) : ReadFile(h, data, len, nullptr, &ov);
+    if (!ok && GetLastError() != ERROR_IO_PENDING) {
+        CloseHandle(ov.hEvent);
+        return false;
+    }
+    HANDLE waits[2] = {ov.hEvent, stop};
+    if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0) {
+        CancelIoEx(h, &ov);
+        GetOverlappedResult(h, &ov, &done, TRUE);
+        CloseHandle(ov.hEvent);
+        return false;
+    }
+    ok = GetOverlappedResult(h, &ov, &done, FALSE);
+    CloseHandle(ov.hEvent);
+    return ok != FALSE;
+}
+
+HANDLE make_pipe_instance(const std::wstring& name, UserOnlySecurity& sec, bool first) {
+    return CreateNamedPipeW(name.c_str(),
+                            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                            PIPE_UNLIMITED_INSTANCES, 64 * 1024, 64 * 1024, 0, sec.sd ? &sec.sa : nullptr);
+}
+}  // namespace
+
+struct ControlServer::Impl {
+    struct Conn {
+        std::thread thread;
+        std::atomic<bool> done{false};
+    };
+    std::wstring name;
+    Handler handler;
+    HANDLE stop = nullptr;
+    HANDLE first = INVALID_HANDLE_VALUE;
+    UserOnlySecurity sec;
+    std::thread acceptor;
+    std::mutex mu;
+    std::list<Conn> conns;
+
+    ~Impl() {
+        if (stop) SetEvent(stop);
+        if (acceptor.joinable()) acceptor.join();
+        for (auto& c : conns)
+            if (c.thread.joinable()) c.thread.join();
+        if (first != INVALID_HANDLE_VALUE) CloseHandle(first);
+        if (stop) CloseHandle(stop);
+    }
+
+    void serve_client(HANDLE pipe, Conn* self) {
+        std::string buf;
+        std::vector<char> tmp(64 * 1024);
+        auto write_all = [&](std::string& data) {
+            size_t off = 0;
+            while (off < data.size()) {
+                DWORD n = 0;
+                if (!pipe_io(pipe, stop, true, data.data() + off, static_cast<DWORD>(data.size() - off), n) || n == 0) return false;
+                off += n;
+            }
+            return true;
+        };
+        while (true) {
+            DWORD n = 0;
+            if (!pipe_io(pipe, stop, false, tmp.data(), static_cast<DWORD>(tmp.size()), n) || n == 0) break;
+            buf.append(tmp.data(), n);
+            if (!drain_lines(buf, handler, write_all)) break;
+        }
+        FlushFileBuffers(pipe);
+        DisconnectNamedPipe(pipe);
+        CloseHandle(pipe);
+        self->done = true;
+    }
+
+    void accept_loop() {
+        HANDLE pipe = first;
+        first = INVALID_HANDLE_VALUE;
+        while (pipe != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            bool connected = ConnectNamedPipe(pipe, &ov) != FALSE;
+            if (!connected) {
+                DWORD e = GetLastError();
+                if (e == ERROR_PIPE_CONNECTED) connected = true;
+                else if (e == ERROR_IO_PENDING) {
+                    HANDLE waits[2] = {ov.hEvent, stop};
+                    if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0) {
+                        DWORD dummy = 0;
+                        connected = GetOverlappedResult(pipe, &ov, &dummy, FALSE) != FALSE;
+                    } else {
+                        CancelIoEx(pipe, &ov);
+                        DWORD dummy = 0;
+                        GetOverlappedResult(pipe, &ov, &dummy, TRUE);
+                        CloseHandle(ov.hEvent);
+                        CloseHandle(pipe);
+                        return;
+                    }
+                }
+            }
+            CloseHandle(ov.hEvent);
+            if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) {
+                CloseHandle(pipe);
+                return;
+            }
+            // Keep an instance listening before handing this one off.
+            HANDLE next = make_pipe_instance(name, sec, false);
+            if (connected) {
+                std::lock_guard lk(mu);
+                for (auto it = conns.begin(); it != conns.end();) {
+                    if (it->done) {
+                        it->thread.join();
+                        it = conns.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (conns.size() < 32) {
+                    Conn& c = conns.emplace_back();
+                    c.thread = std::thread([this, pipe, cp = &c] { serve_client(pipe, cp); });
+                } else {
+                    DisconnectNamedPipe(pipe);
+                    CloseHandle(pipe);
+                }
+            } else {
+                CloseHandle(pipe);
+            }
+            pipe = next;
+            if (pipe == INVALID_HANDLE_VALUE) MN_WARN("app", "control channel: couldn't create a pipe instance ({})", GetLastError());
+        }
+    }
+};
+
+std::unique_ptr<ControlServer> ControlServer::start(Handler handler, std::string& error) {
+    auto impl = std::make_unique<Impl>();
+    impl->name = control_pipe_name();
+    impl->handler = std::move(handler);
+    if (!impl->sec.sd) {
+        error = "couldn't build the control channel's access rules";
+        return nullptr;
+    }
+    impl->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    impl->first = make_pipe_instance(impl->name, impl->sec, true);
+    if (impl->first == INVALID_HANDLE_VALUE) {
+        error = GetLastError() == ERROR_ACCESS_DENIED ? "another Monsoon is already serving agents"
+                                                      : "couldn't create the control pipe (" + std::to_string(GetLastError()) + ")";
+        return nullptr;
+    }
+    Impl* raw = impl.get();
+    impl->acceptor = std::thread([raw] { raw->accept_loop(); });
+    return std::unique_ptr<ControlServer>(new ControlServer(std::move(impl)));
+}
+
+struct ControlConnection::Impl {
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    std::string buf;
+    ~Impl() {
+        if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
+    }
+};
+
+std::unique_ptr<ControlConnection> ControlConnection::connect() {
+    std::wstring name = control_pipe_name();
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        // Identification only: the server can't impersonate us.
+        h = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        if (h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_PIPE_BUSY) break;
+        WaitNamedPipeW(name.c_str(), 1000);
+    }
+    if (h == INVALID_HANDLE_VALUE) return nullptr;
+    // Refuse a pipe squatted by another account.
+    ULONG pid = 0;
+    bool same_user = false;
+    if (GetNamedPipeServerProcessId(h, &pid)) {
+        if (HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+            auto theirs = token_user(proc);
+            auto mine = token_user(GetCurrentProcess());
+            same_user = !theirs.empty() && !mine.empty() &&
+                        EqualSid(reinterpret_cast<TOKEN_USER*>(theirs.data())->User.Sid, reinterpret_cast<TOKEN_USER*>(mine.data())->User.Sid);
+            CloseHandle(proc);
+        }
+    }
+    if (!same_user) {
+        CloseHandle(h);
+        return nullptr;
+    }
+    auto impl = std::make_unique<Impl>();
+    impl->pipe = h;
+    return std::unique_ptr<ControlConnection>(new ControlConnection(std::move(impl)));
+}
+
+bool ControlConnection::request(std::string_view line, std::string& reply) {
+    std::string out(line);
+    out += '\n';
+    size_t off = 0;
+    while (off < out.size()) {
+        DWORD n = 0;
+        if (!WriteFile(impl_->pipe, out.data() + off, static_cast<DWORD>(out.size() - off), &n, nullptr) || n == 0) return false;
+        off += n;
+    }
+    char tmp[16 * 1024];
+    size_t nl;
+    while ((nl = impl_->buf.find('\n')) == std::string::npos) {
+        DWORD n = 0;
+        if (!ReadFile(impl_->pipe, tmp, sizeof(tmp), &n, nullptr) || n == 0) return false;
+        impl_->buf.append(tmp, n);
+        if (impl_->buf.size() > kMaxLine) return false;
+    }
+    reply.assign(impl_->buf, 0, nl);
+    impl_->buf.erase(0, nl + 1);
+    return true;
+}
+
+bool stdin_read_line(std::string& line) {
+    static std::string buf;
+    static bool eof = false;
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    size_t nl;
+    while ((nl = buf.find('\n')) == std::string::npos) {
+        if (eof || in == nullptr || in == INVALID_HANDLE_VALUE) break;
+        char tmp[16 * 1024];
+        DWORD n = 0;
+        if (!ReadFile(in, tmp, sizeof(tmp), &n, nullptr) || n == 0) eof = true;
+        else buf.append(tmp, n);
+    }
+    if (nl == std::string::npos) {
+        if (buf.empty()) return false;
+        line = std::move(buf);
+        buf.clear();
+    } else {
+        line.assign(buf, 0, nl);
+        buf.erase(0, nl + 1);
+    }
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    return true;
+}
+
+bool stdout_write(std::string_view data) {
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out == nullptr || out == INVALID_HANDLE_VALUE) return false;
+    size_t off = 0;
+    while (off < data.size()) {
+        DWORD n = 0;
+        if (!WriteFile(out, data.data() + off, static_cast<DWORD>(data.size() - off), &n, nullptr) || n == 0) return false;
+        off += n;
+    }
+    return true;
+}
+
+bool spawn_detached(const std::string& exe, const std::vector<std::string>& args) {
+    auto quote = [](const std::wstring& a) {
+        if (!a.empty() && a.find_first_of(L" \t\"") == std::wstring::npos) return a;
+        std::wstring q = L"\"";
+        size_t slashes = 0;
+        for (wchar_t ch : a) {
+            if (ch == L'\\') {
+                ++slashes;
+                continue;
+            }
+            q.append(ch == L'"' ? slashes * 2 + 1 : slashes, L'\\');
+            slashes = 0;
+            q += ch;
+        }
+        q.append(slashes * 2, L'\\');
+        return q + L"\"";
+    };
+    std::wstring wexe = utf8_to_wide(exe);
+    std::wstring cmd = quote(wexe);
+    for (const auto& a : args) cmd += L" " + quote(utf8_to_wide(a));
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    // Break away from the launcher's job so closing the agent doesn't close Monsoon.
+    DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT;
+    BOOL ok = CreateProcessW(wexe.c_str(), cmd.data(), nullptr, nullptr, FALSE, flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi);
+    if (!ok) ok = CreateProcessW(wexe.c_str(), cmd.data(), nullptr, nullptr, FALSE, flags, nullptr, nullptr, &si, &pi);
+    if (!ok) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+bool has_display() { return true; }
+
+#else  // POSIX
+
+namespace {
+sockaddr_un control_addr(socklen_t& len) {
+    sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    std::string name = "monsoon-control-" + std::to_string(getuid());
+    a.sun_path[0] = '\0';
+    std::memcpy(a.sun_path + 1, name.data(), name.size());
+    len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
+    return a;
+}
+bool same_user(int fd) {
+    ucred cr{};
+    socklen_t l = sizeof(cr);
+    return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &l) == 0 && cr.uid == getuid();
+}
+// Waits until `fd` is readable; false when woken for shutdown.
+bool wait_readable(int fd, int wake) {
+    pollfd p[2] = {{fd, POLLIN, 0}, {wake, POLLIN, 0}};
+    while (true) {
+        int r = poll(p, 2, -1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 || p[1].revents) return false;
+        return true;
+    }
+}
+bool send_all(int fd, const char* data, size_t len) {
+    while (len) {
+        ssize_t n = send(fd, data, len, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        data += n;
+        len -= static_cast<size_t>(n);
+    }
+    return true;
+}
+}  // namespace
+
+struct ControlServer::Impl {
+    struct Conn {
+        std::thread thread;
+        std::atomic<bool> done{false};
+    };
+    int fd = -1;
+    int wake[2] = {-1, -1};
+    Handler handler;
+    std::thread acceptor;
+    std::list<Conn> conns;
+
+    ~Impl() {
+        if (wake[1] >= 0) {
+            char c = 1;
+            (void)!write(wake[1], &c, 1);
+        }
+        if (acceptor.joinable()) acceptor.join();
+        for (auto& c : conns)
+            if (c.thread.joinable()) c.thread.join();
+        if (fd >= 0) close(fd);
+        if (wake[0] >= 0) close(wake[0]);
+        if (wake[1] >= 0) close(wake[1]);
+    }
+
+    void serve_client(int c, Conn* self) {
+        std::string buf;
+        std::vector<char> tmp(64 * 1024);
+        auto write_all = [&](std::string& data) { return send_all(c, data.data(), data.size()); };
+        while (wait_readable(c, wake[0])) {
+            ssize_t n = read(c, tmp.data(), tmp.size());
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            buf.append(tmp.data(), static_cast<size_t>(n));
+            if (!drain_lines(buf, handler, write_all)) break;
+        }
+        close(c);
+        self->done = true;
+    }
+
+    void accept_loop() {
+        while (wait_readable(fd, wake[0])) {
+            int c = accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
+            if (c < 0) continue;
+            if (!same_user(c)) {
+                close(c);
+                continue;
+            }
+            for (auto it = conns.begin(); it != conns.end();) {
+                if (it->done) {
+                    it->thread.join();
+                    it = conns.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (conns.size() >= 32) {
+                close(c);
+                continue;
+            }
+            Conn& conn = conns.emplace_back();
+            conn.thread = std::thread([this, c, cp = &conn] { serve_client(c, cp); });
+        }
+    }
+};
+
+std::unique_ptr<ControlServer> ControlServer::start(Handler handler, std::string& error) {
+    auto impl = std::make_unique<Impl>();
+    impl->handler = std::move(handler);
+    socklen_t len;
+    sockaddr_un addr = control_addr(len);
+    impl->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (impl->fd < 0 || pipe2(impl->wake, O_CLOEXEC) != 0) {
+        error = std::string("couldn't create the control socket: ") + std::strerror(errno);
+        return nullptr;
+    }
+    if (bind(impl->fd, reinterpret_cast<sockaddr*>(&addr), len) != 0) {
+        error = errno == EADDRINUSE ? "another Monsoon is already serving agents" : std::string("bind: ") + std::strerror(errno);
+        return nullptr;
+    }
+    listen(impl->fd, 16);
+    Impl* raw = impl.get();
+    impl->acceptor = std::thread([raw] { raw->accept_loop(); });
+    return std::unique_ptr<ControlServer>(new ControlServer(std::move(impl)));
+}
+
+struct ControlConnection::Impl {
+    int fd = -1;
+    std::string buf;
+    ~Impl() {
+        if (fd >= 0) close(fd);
+    }
+};
+
+std::unique_ptr<ControlConnection> ControlConnection::connect() {
+    socklen_t len;
+    sockaddr_un addr = control_addr(len);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return nullptr;
+    // The server must run as us too (abstract names aren't owned by anyone).
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), len) != 0 || !same_user(fd)) {
+        close(fd);
+        return nullptr;
+    }
+    auto impl = std::make_unique<Impl>();
+    impl->fd = fd;
+    return std::unique_ptr<ControlConnection>(new ControlConnection(std::move(impl)));
+}
+
+bool ControlConnection::request(std::string_view line, std::string& reply) {
+    std::string out(line);
+    out += '\n';
+    if (!send_all(impl_->fd, out.data(), out.size())) return false;
+    char tmp[16 * 1024];
+    size_t nl;
+    while ((nl = impl_->buf.find('\n')) == std::string::npos) {
+        ssize_t n = read(impl_->fd, tmp, sizeof(tmp));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        impl_->buf.append(tmp, static_cast<size_t>(n));
+        if (impl_->buf.size() > kMaxLine) return false;
+    }
+    reply.assign(impl_->buf, 0, nl);
+    impl_->buf.erase(0, nl + 1);
+    return true;
+}
+
+bool stdin_read_line(std::string& line) {
+    static std::string buf;
+    static bool eof = false;
+    size_t nl;
+    while ((nl = buf.find('\n')) == std::string::npos && !eof) {
+        char tmp[16 * 1024];
+        ssize_t n = read(0, tmp, sizeof(tmp));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) eof = true;
+        else buf.append(tmp, static_cast<size_t>(n));
+    }
+    if (nl == std::string::npos) {
+        if (buf.empty()) return false;
+        line = std::move(buf);
+        buf.clear();
+    } else {
+        line.assign(buf, 0, nl);
+        buf.erase(0, nl + 1);
+    }
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    return true;
+}
+
+bool stdout_write(std::string_view data) {
+    size_t off = 0;
+    while (off < data.size()) {
+        ssize_t n = write(1, data.data() + off, data.size() - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool spawn_detached(const std::string& exe, const std::vector<std::string>& args) {
+    std::vector<std::string> store;
+    store.push_back(exe);
+    for (const auto& a : args) store.push_back(a);
+    std::vector<char*> argv;
+    for (auto& s : store) argv.push_back(s.data());
+    argv.push_back(nullptr);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    posix_spawnattr_t at;
+    posix_spawnattr_init(&at);
+#ifdef POSIX_SPAWN_SETSID
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID);
+#endif
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, exe.c_str(), &fa, &at, argv.data(), environ);
+    posix_spawnattr_destroy(&at);
+    posix_spawn_file_actions_destroy(&fa);
+    return rc == 0;
+}
+
+bool has_display() {
+    const char* x = std::getenv("DISPLAY");
+    const char* w = std::getenv("WAYLAND_DISPLAY");
+    return (x && *x) || (w && *w);
+}
+
+#endif
+
+ControlServer::ControlServer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ControlServer::~ControlServer() = default;
+ControlConnection::ControlConnection(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ControlConnection::~ControlConnection() = default;
 
 // ---------------------------------------------------------------------------
 // File associations

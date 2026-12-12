@@ -26,6 +26,7 @@
 namespace mn::net {
 class EventLoop;
 class TcpListener;
+class TcpSocket;
 class UdpSocket;
 class HttpClient;
 class Resolver;
@@ -202,6 +203,9 @@ private:
     std::map<TorrentId, std::unique_ptr<Torrent>> torrents_;
     std::vector<std::unique_ptr<Peer>> pending_;
     int half_open_ = 0;
+    // Outgoing connects in flight, so shutdown can abort them (their callbacks own the sockets).
+    std::unordered_map<u64, std::weak_ptr<std::unique_ptr<net::TcpSocket>>> connecting_;
+    u64 next_connect_ = 0;
     u64 peer_key_ = 0;
     bool queue_dirty_ = true;
     mutable std::mutex ids_mu_;

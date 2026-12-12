@@ -121,6 +121,7 @@ Json settings_to_json(const Settings& s) {
     a.set("peer_turnover", s.peer_turnover);
     a.set("watch_folder_enabled", s.watch_folder_enabled);
     a.set("watch_folder", s.watch_folder);
+    a.set("agent_access", s.agent_access);
     j.set("automation", std::move(a));
 
     Json ui = Json::object();
@@ -206,6 +207,7 @@ Settings settings_from_json(const Json& j) {
     s.peer_turnover = a.get_bool("peer_turnover", s.peer_turnover);
     s.watch_folder_enabled = a.get_bool("watch_folder_enabled", s.watch_folder_enabled);
     s.watch_folder = a.get_string("watch_folder", s.watch_folder);
+    s.agent_access = a.get_bool("agent_access", s.agent_access);
 
     const Json& ui = sec("interface");
     s.theme = ui.get_string("theme", s.theme);

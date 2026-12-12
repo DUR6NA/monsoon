@@ -188,6 +188,7 @@ private:
     bool needs_check_ = false;
     bool finished_once_ = false;
     bool moving_ = false;
+    bool removing_ = false;  // writes aborted by the removal are expected
     std::string error_;
     bool error_disk_ = false;
     int retry_count_ = 0;

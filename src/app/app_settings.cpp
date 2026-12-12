@@ -144,6 +144,7 @@ void App::draw_settings(Rect r) {
             toggle_row("set-smartq", "Smart queue", "Stalled torrents keep searching without taking a download slot, so one dead torrent never blocks the rest.", s.smart_queue);
             toggle_row("set-retry", "Auto resume", "Torrents pick up where they left off: when Monsoon starts, when the network or VPN comes back, after your computer wakes, and after temporary problems like a disconnected drive.", s.auto_retry);
             toggle_row("set-turnover", "Replace idle peers", "Swaps peers that stopped sending for fresh ones when downloads slow down.", s.peer_turnover);
+            toggle_row("set-agents", "AI agents", "Lets assistants like Claude list, add, diagnose and fix torrents over MCP. They connect by running “monsoon mcp”. Only apps running under your account can connect.", s.agent_access);
             row("Active downloads", "How many torrents download at the same time.", 160, [&](Rect cr) {
                 int idx = std::clamp(s.max_active_downloads, 1, 10) - 1;
                 if (ui_.select(ui_.id("set-maxdl"), cr, idx, {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"})) s.max_active_downloads = idx + 1;
@@ -177,7 +178,7 @@ void App::draw_settings(Rect r) {
                    s.anonymous_mode != before.anonymous_mode || s.ip_filter != before.ip_filter ||
                    s.auto_trackers != before.auto_trackers || s.fetch_tracker_lists != before.fetch_tracker_lists ||
                    s.smart_queue != before.smart_queue || s.auto_retry != before.auto_retry ||
-                   s.peer_turnover != before.peer_turnover || s.max_active_downloads != before.max_active_downloads;
+                   s.peer_turnover != before.peer_turnover || s.agent_access != before.agent_access || s.max_active_downloads != before.max_active_downloads;
     if (changed) client_.apply_settings(s);
 }
 
