@@ -10,7 +10,7 @@ set(MONSOON_MODULES "${MONSOON_ALL_MODULES}" CACHE STRING "Modules to build")
 
 # Only the graphical modules need SDL3, which comes from vcpkg.
 set(_needs_sdl OFF)
-foreach(_m gfx ui app)
+foreach(_m gfx app)
   if(_m IN_LIST MONSOON_MODULES)
     set(_needs_sdl ON)
   endif()
