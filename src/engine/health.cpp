@@ -161,12 +161,14 @@ void exchange_rules(const SwarmFacts& f, Builder& b) {
     if (f.bytes_remaining > 0 && f.bytes_unavailable > 0 && f.seeds_connected == 0 && f.peers_connected > 0) {
         double frac = static_cast<double>(f.bytes_unavailable) / static_cast<double>(f.bytes_remaining);
         if (f.swarm_seeds == 0) {
+            std::string what = frac >= 0.999 ? std::format("None of the remaining {} is", format_bytes(f.bytes_remaining))
+                                             : std::format("{} of what's left ({}) isn't", pct(frac), format_bytes(f.bytes_unavailable));
             b.add("no-seeds", Severity::problem, Stage::exchange, 750,
                   std::format("Stalled: nobody has the missing {}", format_bytes(f.bytes_unavailable)),
-                  std::format("{} of what's left isn't available from any connected peer, and the trackers report "
-                              "no seeds. The download can't finish until someone with the full file comes online. "
-                              "Monsoon keeps searching and will continue automatically.",
-                              pct(frac)),
+                  std::format("{} available from any connected peer, and the trackers report no seeds. The download "
+                              "can't finish until someone with the full file comes online. Monsoon keeps searching "
+                              "and will continue automatically.",
+                              what),
                   f.is_private ? FixKind::reannounce : FixKind::add_trackers,
                   f.is_private ? "Search again" : "Search more trackers");
         } else {

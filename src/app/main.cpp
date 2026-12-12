@@ -1,0 +1,520 @@
+// Monsoon entry point: window, renderer, input translation and the main loop.
+//
+//   monsoon [magnet | file.torrent ...]
+//   monsoon --demo                         simulated session (no network)
+//   monsoon --screenshot out.png [--size 1360x860] [--scale 1] [--theme light|dark]
+//           [--select N] [--tab overview|health|peers|trackers|files] [--filter all|downloading|...]
+//           [--settings] [--add] [--frames N] [--backend auto|gpu|gl]
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <span>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "app/app.hpp"
+#include "app/demo.hpp"
+#include "app/platform.hpp"
+#include "base/log.hpp"
+#include "base/strings.hpp"
+#include "engine/client.hpp"
+#include "font/text.hpp"
+#include "gfx/renderer.hpp"
+#include "ui/painter.hpp"
+#include "ui/ui.hpp"
+
+#ifdef _WIN32
+#include <dwmapi.h>
+#include <windows.h>
+#endif
+
+namespace mn::app {
+std::unique_ptr<engine::Client> make_engine_client(const std::string& state_dir, std::string& error);
+std::span<const unsigned char> display_font_data();
+}
+
+using namespace mn;
+
+namespace {
+
+struct Options {
+    bool demo = false;
+    std::string screenshot;
+    int width = 1360, height = 860;
+    float scale = 0;
+    std::string theme = "system";
+    int select = -1;
+    std::string tab;
+    std::string filter;
+    bool settings = false;
+    bool add = false;
+    int frames = 45;  // lets enter animations settle before a screenshot
+    gfx::Backend backend = gfx::Backend::automatic;
+    std::vector<std::string> inputs;
+};
+
+Options parse_args(int argc, char** argv) {
+    Options o;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
+        if (a == "--demo") o.demo = true;
+        else if (a == "--screenshot") o.screenshot = next();
+        else if (a == "--size") {
+            std::string s = next();
+            auto x = s.find('x');
+            if (x != std::string::npos) {
+                o.width = std::max(320, std::atoi(s.substr(0, x).c_str()));
+                o.height = std::max(240, std::atoi(s.substr(x + 1).c_str()));
+            }
+        } else if (a == "--scale") o.scale = static_cast<float>(std::atof(next().c_str()));
+        else if (a == "--theme") o.theme = next();
+        else if (a == "--select") o.select = std::atoi(next().c_str());
+        else if (a == "--tab") o.tab = next();
+        else if (a == "--filter") o.filter = next();
+        else if (a == "--settings") o.settings = true;
+        else if (a == "--add") o.add = true;
+        else if (a == "--frames") o.frames = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--backend") {
+            std::string b = next();
+            o.backend = b == "gl" ? gfx::Backend::opengl : b == "gpu" ? gfx::Backend::sdl_gpu : gfx::Backend::automatic;
+        } else if (!a.empty() && a[0] != '-') o.inputs.push_back(a);
+    }
+    return o;
+}
+
+ui::Key map_key(SDL_Keycode k) {
+    switch (k) {
+        case SDLK_TAB: return ui::Key::tab;
+        case SDLK_RETURN: case SDLK_KP_ENTER: return ui::Key::enter;
+        case SDLK_ESCAPE: return ui::Key::escape;
+        case SDLK_BACKSPACE: return ui::Key::backspace;
+        case SDLK_DELETE: return ui::Key::del;
+        case SDLK_LEFT: return ui::Key::left;
+        case SDLK_RIGHT: return ui::Key::right;
+        case SDLK_UP: return ui::Key::up;
+        case SDLK_DOWN: return ui::Key::down;
+        case SDLK_HOME: return ui::Key::home;
+        case SDLK_END: return ui::Key::end;
+        case SDLK_PAGEUP: return ui::Key::page_up;
+        case SDLK_PAGEDOWN: return ui::Key::page_down;
+        case SDLK_SPACE: return ui::Key::space;
+        case SDLK_A: return ui::Key::a;
+        case SDLK_C: return ui::Key::c;
+        case SDLK_V: return ui::Key::v;
+        case SDLK_X: return ui::Key::x;
+        case SDLK_Z: return ui::Key::z;
+        case SDLK_Y: return ui::Key::y;
+        case SDLK_F: return ui::Key::f;
+        case SDLK_N: return ui::Key::n;
+        case SDLK_O: return ui::Key::o;
+        case SDLK_P: return ui::Key::p;
+        case SDLK_COMMA: return ui::Key::comma;
+        case SDLK_F2: return ui::Key::f2;
+        case SDLK_F5: return ui::Key::f5;
+        case SDLK_EQUALS: case SDLK_KP_PLUS: return ui::Key::plus;
+        case SDLK_MINUS: case SDLK_KP_MINUS: return ui::Key::minus;
+        default: return ui::Key::none;
+    }
+}
+
+// Results from async OS dialogs / other instances, delivered on the main thread.
+struct MainQueue {
+    std::mutex mu;
+    std::deque<std::function<void()>> jobs;
+    Uint32 wake_event = 0;
+    void post(std::function<void()> fn) {
+        {
+            std::lock_guard lk(mu);
+            jobs.push_back(std::move(fn));
+        }
+        SDL_Event e{};
+        e.type = wake_event;
+        SDL_PushEvent(&e);
+    }
+    void run() {
+        std::deque<std::function<void()>> todo;
+        {
+            std::lock_guard lk(mu);
+            todo.swap(jobs);
+        }
+        for (auto& j : todo) j();
+    }
+};
+MainQueue g_main;
+app::App* g_app = nullptr;  // main thread only
+
+void style_native_titlebar(SDL_Window* w, bool dark, ui::Color bg) {
+#ifdef _WIN32
+    HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(w), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    if (!hwnd) return;
+    BOOL d = dark ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &d, sizeof(d));
+    COLORREF cap = RGB(static_cast<int>(bg.r * 255), static_cast<int>(bg.g * 255), static_cast<int>(bg.b * 255));
+    DwmSetWindowAttribute(hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &cap, sizeof(cap));
+    COLORREF border = cap;
+    DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof(border));
+#else
+    (void)w;
+    (void)dark;
+    (void)bg;
+#endif
+}
+
+struct Window {
+    SDL_Window* window = nullptr;
+    std::unique_ptr<gfx::Renderer> renderer;
+};
+
+Window create_window(const char* title, int w, int h, bool hidden, gfx::Backend pref) {
+    auto attempt = [&](gfx::Backend b) -> Window {
+        Window out;
+        SDL_WindowFlags flags = SDL_WINDOW_HIGH_PIXEL_DENSITY | gfx::Renderer::required_window_flags(b) |
+                                (hidden ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
+        out.window = SDL_CreateWindow(title, w, h, flags);
+        if (!out.window) return out;
+        out.renderer = gfx::Renderer::create(out.window, b);
+        if (!out.renderer) {
+            SDL_DestroyWindow(out.window);
+            out.window = nullptr;
+        }
+        return out;
+    };
+    if (pref != gfx::Backend::automatic) return attempt(pref);
+    Window w1 = attempt(gfx::Backend::sdl_gpu);
+    if (w1.renderer) return w1;
+    MN_WARN("app", "SDL_GPU unavailable ({}), falling back to OpenGL", SDL_GetError());
+    return attempt(gfx::Backend::opengl);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options opt = parse_args(argc, argv);
+    bool headless = !opt.screenshot.empty();
+    if (headless) opt.demo = true;
+    log::set_stderr(true);
+
+    // Single instance: forward arguments to the running app and exit.
+    std::unique_ptr<app::SingleInstance> instance;
+    if (!headless && !opt.demo) {
+        // Arguments from later launches (e.g. a magnet clicked in a browser) arrive here.
+        instance = app::SingleInstance::acquire(opt.inputs, [](std::vector<std::string> args) {
+            g_main.post([args = std::move(args)] {
+                if (g_app) g_app->open_inputs(args);
+            });
+        });
+        if (!instance) return 0;
+    }
+
+    SDL_SetHint(SDL_HINT_APP_NAME, "Monsoon");
+    SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR, "1");
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    g_main.wake_event = SDL_RegisterEvents(1);
+
+    float content_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+    if (content_scale <= 0) content_scale = 1;
+    int win_w = headless ? opt.width : static_cast<int>(static_cast<float>(opt.width) * content_scale);
+    int win_h = headless ? opt.height : static_cast<int>(static_cast<float>(opt.height) * content_scale);
+    Window win = create_window("Monsoon", win_w, win_h, headless, opt.backend);
+    if (!win.renderer) {
+        std::fprintf(stderr, "Monsoon couldn't start its renderer: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+    SDL_SetWindowMinimumSize(win.window, static_cast<int>(900 * (headless ? 1 : content_scale)), static_cast<int>(600 * (headless ? 1 : content_scale)));
+    if (headless) {
+        gfx::IRect ps = win.renderer->pixel_size();
+        if (ps.w != opt.width || ps.h != opt.height) {
+            int ww = 0, wh = 0;
+            SDL_GetWindowSize(win.window, &ww, &wh);
+            SDL_SetWindowSize(win.window, static_cast<int>(static_cast<double>(ww) * opt.width / std::max(ps.w, 1) + 0.5),
+                              static_cast<int>(static_cast<double>(wh) * opt.height / std::max(ps.h, 1) + 0.5));
+            SDL_SyncWindow(win.window);
+        }
+    }
+    gfx::BackendInfo bi = win.renderer->info();
+    MN_INFO("app", "renderer: {} on {}", bi.api, bi.device);
+
+    // Data source
+    std::unique_ptr<engine::Client> client;
+    app::DemoSession* demo = nullptr;
+    if (opt.demo) {
+        auto d = std::make_unique<app::DemoSession>();
+        demo = d.get();
+        client = std::move(d);
+    } else {
+        std::string err;
+        client = app::make_engine_client(app::state_dir(), err);
+        if (!client) {
+            std::fprintf(stderr, "Monsoon couldn't start its engine: %s\n", err.c_str());
+            SDL_Quit();
+            return 1;
+        }
+    }
+    client->set_snapshot_listener([] {
+        SDL_Event e{};
+        e.type = g_main.wake_event;
+        SDL_PushEvent(&e);
+    });
+
+    font::TextEngine text;
+    ui::Painter painter(*win.renderer, text);
+    {
+        auto serif = app::display_font_data();
+        mn::Error ferr;
+        font::FontId id = text.load_static(ByteSpan(serif.data(), serif.size()), 0, &ferr);
+        if (id != font::kNoFont) painter.set_serif_face(id);
+        else MN_WARN("app", "display font failed to load: {}", ferr.message());
+    }
+    bool system_dark = SDL_GetSystemTheme() == SDL_SYSTEM_THEME_DARK;
+    std::string theme = opt.theme != "system" ? opt.theme : client->settings().theme;
+    ui::Ui ui(painter, ui::Theme::make_light());
+    app::AppOptions ao;
+    ao.demo = opt.demo;
+    ao.theme = theme;
+    ao.system_dark = system_dark;
+    app::App application(ui, *client, ao);
+    application.renderer_info = bi.api + " · " + bi.device;
+    g_app = &application;
+
+    ui.get_clipboard = [] {
+        char* t = SDL_GetClipboardText();
+        std::string s = t ? t : "";
+        SDL_free(t);
+        return s;
+    };
+    ui.set_clipboard = [](const std::string& s) { SDL_SetClipboardText(s.c_str()); };
+    application.on_reveal = [](std::string path) { app::reveal_in_file_manager(path); };
+    application.on_open_path = [](std::string path) {
+        if (!path.empty()) app::open_with_default_app(path);
+    };
+    SDL_Window* window = win.window;
+    application.on_open_file = [window] {
+        static const SDL_DialogFileFilter filters[] = {{"Torrent files", "torrent"}, {"All files", "*"}};
+        SDL_ShowOpenFileDialog(
+            [](void*, const char* const* files, int) {
+                std::vector<std::string> list;
+                if (files)
+                    for (int i = 0; files[i]; ++i) list.emplace_back(files[i]);
+                if (!list.empty()) g_main.post([list] { g_app->open_inputs(list); });
+            },
+            nullptr, window, filters, 2, nullptr, true);
+    };
+    application.on_choose_folder = [window](std::function<void(std::string)> done) {
+        auto* cb = new std::function<void(std::string)>(std::move(done));
+        SDL_ShowOpenFolderDialog(
+            [](void* ud, const char* const* files, int) {
+                auto* f = static_cast<std::function<void(std::string)>*>(ud);
+                std::string path = files && files[0] ? files[0] : "";
+                g_main.post([f, path] {
+                    (*f)(path);
+                    delete f;
+                });
+            },
+            cb, window, nullptr, false);
+    };
+    application.on_register_handler = [&ui] {
+        std::string msg;
+        mn::Error e = app::register_file_associations(app::executable_path(), msg);
+        ui.toast(e ? "Couldn't register: " + e.message() : msg, e ? ui.c().problem : ui.c().accent);
+    };
+
+    if (opt.filter == "downloading") application.set_filter(app::Filter::downloading);
+    else if (opt.filter == "seeding") application.set_filter(app::Filter::seeding);
+    else if (opt.filter == "attention") application.set_filter(app::Filter::attention);
+    if (opt.select >= 0) application.select_index(opt.select);
+    if (opt.tab == "health") application.set_tab(app::InspectorTab::health);
+    else if (opt.tab == "peers") application.set_tab(app::InspectorTab::peers);
+    else if (opt.tab == "trackers") application.set_tab(app::InspectorTab::trackers);
+    else if (opt.tab == "files") application.set_tab(app::InspectorTab::files);
+    if (opt.settings) application.open_settings();
+    if (opt.add) application.open_add_dialog("magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056&dn=Cosmos+Laundromat");
+    if (!opt.inputs.empty()) application.open_inputs(opt.inputs);
+
+    if (!headless) {
+        style_native_titlebar(window, application.dark(), application.dark() ? ui::Theme::make_dark().c.bg : ui::Theme::make_light().c.bg);
+        SDL_ShowWindow(window);
+    }
+
+    SDL_Cursor* cursors[6] = {
+        SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT), SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER),
+        SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_TEXT), SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_EW_RESIZE),
+        SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_NS_RESIZE), SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_MOVE)};
+    ui::Cursor current_cursor = ui::Cursor::arrow;
+
+    auto start = std::chrono::steady_clock::now();
+    auto last = start;
+    double last_demo_tick = -1;
+    bool running = true;
+    bool text_input_on = false;
+    int frame = 0;
+    int dirty_frames = 2;
+    ui::Input input;
+    bool last_dark = application.dark();
+    int rc = 0;
+
+    while (running) {
+        // Sleep until something happens unless animating.
+        bool want_frame = dirty_frames > 0 || ui.needs_redraw() || headless;
+        SDL_Event ev;
+        bool have = want_frame ? SDL_PollEvent(&ev) : SDL_WaitEventTimeout(&ev, demo ? 1000 : 500);
+        // Reset per-frame input.
+        input.pressed[0] = input.pressed[1] = input.pressed[2] = false;
+        input.released[0] = input.released[1] = input.released[2] = false;
+        input.wheel = {};
+        input.text.clear();
+        input.keys.clear();
+        input.dropped_files.clear();
+        input.dropped_text.clear();
+        input.clicks = 0;
+        float scale = opt.scale > 0 ? opt.scale : (headless ? 1.f : SDL_GetWindowDisplayScale(window));
+        if (scale <= 0) scale = 1;
+        float density = SDL_GetWindowPixelDensity(window);
+        auto to_logical = [&](float x, float y) { return ui::Vec2{x * density / scale, y * density / scale}; };
+        while (have) {
+            switch (ev.type) {
+                case SDL_EVENT_QUIT: running = false; break;
+                case SDL_EVENT_WINDOW_CLOSE_REQUESTED: running = false; break;
+                case SDL_EVENT_MOUSE_MOTION:
+                    input.mouse = to_logical(ev.motion.x, ev.motion.y);
+                    input.mouse_inside = true;
+                    break;
+                case SDL_EVENT_WINDOW_MOUSE_LEAVE: input.mouse_inside = false; break;
+                case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                case SDL_EVENT_MOUSE_BUTTON_UP: {
+                    int b = ev.button.button == SDL_BUTTON_LEFT ? 0 : ev.button.button == SDL_BUTTON_RIGHT ? 1 : ev.button.button == SDL_BUTTON_MIDDLE ? 2 : -1;
+                    if (b < 0) break;
+                    input.mouse = to_logical(ev.button.x, ev.button.y);
+                    input.mouse_inside = true;
+                    bool down = ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+                    input.down[b] = down;
+                    if (down) {
+                        input.pressed[b] = true;
+                        if (b == 0) input.clicks = ev.button.clicks;
+                    } else {
+                        input.released[b] = true;
+                    }
+                    break;
+                }
+                case SDL_EVENT_MOUSE_WHEEL:
+                    input.wheel.x += ev.wheel.x;
+                    input.wheel.y += ev.wheel.y;
+                    break;
+                case SDL_EVENT_KEY_DOWN: {
+                    ui::Key k = map_key(ev.key.key);
+                    if (k != ui::Key::none) input.keys.push_back({k, ev.key.repeat});
+                    break;
+                }
+                case SDL_EVENT_TEXT_INPUT:
+                    input.text += ev.text.text;
+                    input.composition.clear();
+                    break;
+                case SDL_EVENT_TEXT_EDITING: input.composition = ev.edit.text ? ev.edit.text : ""; break;
+                case SDL_EVENT_DROP_FILE:
+                    if (ev.drop.data) input.dropped_files.emplace_back(ev.drop.data);
+                    break;
+                case SDL_EVENT_DROP_TEXT:
+                    if (ev.drop.data) input.dropped_text = ev.drop.data;
+                    break;
+                case SDL_EVENT_WINDOW_FOCUS_GAINED: input.focused = true; break;
+                case SDL_EVENT_WINDOW_FOCUS_LOST:
+                    input.focused = false;
+                    input.down[0] = input.down[1] = input.down[2] = false;
+                    break;
+                case SDL_EVENT_SYSTEM_THEME_CHANGED:
+                    application.set_system_dark(SDL_GetSystemTheme() == SDL_SYSTEM_THEME_DARK);
+                    break;
+                default:
+                    if (ev.type == g_main.wake_event) g_main.run();
+                    break;
+            }
+            dirty_frames = std::max(dirty_frames, 2);
+            have = SDL_PollEvent(&ev);
+        }
+        SDL_Keymod mods = SDL_GetModState();
+        input.ctrl = (mods & SDL_KMOD_CTRL) != 0;
+        input.shift = (mods & SDL_KMOD_SHIFT) != 0;
+        input.alt = (mods & SDL_KMOD_ALT) != 0;
+        input.super = (mods & SDL_KMOD_GUI) != 0;
+        if (!running) break;
+
+        auto now = std::chrono::steady_clock::now();
+        float dt = std::chrono::duration<float>(now - last).count();
+        last = now;
+        double t = std::chrono::duration<double>(now - start).count();
+        if (demo) {
+            double sim_t = headless ? 600.0 + frame : t;
+            if (sim_t - last_demo_tick >= 1.0 || headless) {
+                demo->advance(sim_t);
+                last_demo_tick = sim_t;
+                dirty_frames = std::max(dirty_frames, 1);
+            }
+        }
+        if (!want_frame && dirty_frames <= 0 && !ui.needs_redraw()) continue;
+
+        if (!win.renderer->begin_frame()) {
+            if (headless) {
+                std::fprintf(stderr, "begin_frame failed\n");
+                rc = 1;
+                break;
+            }
+            continue;
+        }
+        gfx::IRect ps = win.renderer->pixel_size();
+        ui::Vec2 logical{static_cast<float>(ps.w) / scale, static_cast<float>(ps.h) / scale};
+        painter.begin_frame(scale);
+        ui.begin_frame(input, logical, headless ? 1.f / 60.f : dt);
+        application.frame();
+        ui.end_frame();
+        painter.end_frame(ui.c().bg);
+        win.renderer->end_frame();
+        ++frame;
+        if (dirty_frames > 0) --dirty_frames;
+
+        if (application.dark() != last_dark && !headless) {
+            last_dark = application.dark();
+            style_native_titlebar(window, last_dark, ui.c().bg);
+        }
+        ui::Cursor want = ui.cursor();
+        if (want != current_cursor) {
+            current_cursor = want;
+            SDL_SetCursor(cursors[static_cast<int>(want)]);
+        }
+        if (ui.wants_text_input() != text_input_on) {
+            text_input_on = ui.wants_text_input();
+            if (text_input_on) SDL_StartTextInput(window);
+            else SDL_StopTextInput(window);
+        }
+        if (text_input_on) {
+            ui::Rect r = ui.text_input_rect();
+            SDL_Rect area{static_cast<int>(r.x * scale / density), static_cast<int>(r.y * scale / density),
+                          static_cast<int>(r.w * scale / density) + 1, static_cast<int>(r.h * scale / density)};
+            SDL_SetTextInputArea(window, &area, 0);
+        }
+        if (headless && frame >= opt.frames) {
+            if (win.renderer->capture_png(opt.screenshot)) std::printf("wrote %s (%dx%d)\n", opt.screenshot.c_str(), ps.w, ps.h);
+            else {
+                std::fprintf(stderr, "capture failed\n");
+                rc = 1;
+            }
+            running = false;
+        }
+    }
+    g_app = nullptr;
+    for (auto* c : cursors) SDL_DestroyCursor(c);
+    client.reset();
+    win.renderer.reset();
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return rc;
+}

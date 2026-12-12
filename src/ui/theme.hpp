@@ -1,5 +1,5 @@
 // Monsoon's design tokens: palette, typography scale, spacing, radii and
-// elevation for the dark and light themes.
+// elevation for the dark and light themes. See theme.cpp for the direction.
 #pragma once
 
 #include <string_view>
@@ -9,7 +9,7 @@
 namespace mn::ui {
 
 enum class FontWeight : unsigned char { regular, medium, semibold, bold };
-enum class FontFamily : unsigned char { sans, mono };
+enum class FontFamily : unsigned char { sans, mono, serif };  // serif: editorial display headings
 
 struct TextStyle {
     float size = 13;
@@ -30,6 +30,9 @@ struct Palette {
     Color text_muted;
     Color text_faint;
     Color text_on_accent;
+    Color ink;           // primary buttons (dark pill on light, light pill on dark)
+    Color ink_hover;
+    Color on_ink;
     Color accent;
     Color accent_hover;
     Color accent_soft;   // tinted background for selections / badges
