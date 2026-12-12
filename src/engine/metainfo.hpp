@@ -64,6 +64,10 @@ public:
     // Installs a piece layer received from peers after verifying it hashes up to
     // the file's pieces root.
     bool set_piece_layer(size_t file_index, std::vector<Hash32> layer);
+    // Installs a layer whose hashes were already proven against the pieces
+    // root (assembled from verified BEP 52 "hashes" responses); only the
+    // count is checked, so this costs no hashing.
+    bool set_verified_piece_layer(size_t file_index, std::vector<Hash32> layer);
     // First global piece index of a (piece-aligned) file, for v2.
     u32 file_first_piece(size_t file_index) const;
 

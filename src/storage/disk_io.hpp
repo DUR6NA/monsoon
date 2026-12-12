@@ -157,6 +157,10 @@ public:
     // SHA-1 of the piece (if v1_hashes) and SHA-256 of each 16 KiB block of
     // its file data (if v2_hashes; the last block of a file may be short).
     void async_hash_piece(StorageId id, u32 piece, HashHandler cb);
+    // SHA-256 of each 16 KiB block of the piece's file data, read from disk
+    // whatever the storage's hash settings (answering BEP 52 hash requests
+    // for pieces we have). Needs a v2-aligned layout; v1 is always zero.
+    void async_block_hashes(StorageId id, u32 piece, HashHandler cb);
     // Forgets cached (not yet written) data of a piece, e.g. after its hash
     // failed. Pending write callbacks of dropped blocks get Errc::aborted.
     void clear_piece(StorageId id, u32 piece);

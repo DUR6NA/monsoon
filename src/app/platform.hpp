@@ -97,11 +97,13 @@ private:
     bool active_ = false;
 #ifndef _WIN32
     int child_pid_ = -1;
+    int pipe_fd_ = -1;  // write end of the pipe that keeps the inhibitor alive
 #endif
 };
 
 std::string executable_path();
 std::string default_download_dir();
-std::string state_dir();  // per-user application data directory (created)
+std::string state_dir();
+std::string default_state_path();  // state_dir() without creating it  // per-user application data directory (created)
 
 }  // namespace mn::app

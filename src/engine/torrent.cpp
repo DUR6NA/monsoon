@@ -16,6 +16,8 @@
 #include "engine/policy.hpp"
 #include "engine/safety.hpp"
 #include "engine/session.hpp"
+#include "engine/web_seed.hpp"
+#include "engine/torrent_hashes.hpp"
 #include "storage/merkle.hpp"
 #include "tracker/tracker_manager.hpp"
 #include "tracker/tracker_pool.hpp"
@@ -109,6 +111,7 @@ Torrent::Torrent(Session& s, TorrentParams p)
         web_seeds_.insert(web_seeds_.end(), p.info->web_seeds().begin(), p.info->web_seeds().end());
     }
     if (!p.trackers.empty()) trackers_->add_tiers(p.trackers, tracker::TrackerSource::magnet);
+    dedupe_web_seeds(web_seeds_);  // resume data repeats the .torrent's url-list
     for (const auto& rt : resume_trackers) {
         if (trackers_->find(rt.url)) continue;
         if (private_ && rt.auto_added) continue;
@@ -149,6 +152,7 @@ Torrent::Torrent(Session& s, TorrentParams p)
 }
 
 Torrent::~Torrent() {
+    stop_web_seeds();
     for (auto& [k, p] : peers_) p->attach(nullptr);
     peers_.clear();
     session_.limiter_down().destroy(down_channel_);
@@ -224,6 +228,7 @@ void Torrent::init_metadata(std::shared_ptr<TorrentInfo> info, bool from_magnet)
     storage_ = session_.disk().add_storage(sp, &err);
     has_storage_ = !err;
     if (err) set_error("Couldn't prepare the download folder: " + err.message(), true);
+    start_hash_transfer();  // v2 without piece layers (magnet): fetch them from peers
     dirty_ = true;
 }
 
@@ -310,17 +315,13 @@ void Torrent::on_metadata_piece(Peer& p, u32 piece, u64 total, ByteSpan data) {
     meta_.clear();
     session_.on_metadata_received(*this);
     for (auto& [k, peer] : peers_) peer->on_metadata_ready();
+    hash_round(session_.now());  // v2: ask for the piece layers right away
     if (needs_check_) start_check(true);
+    start_web_seeds();  // magnet ws= (no-op while checking or stopped)
 }
 
 void Torrent::on_metadata_reject(Peer& p, u32 piece) {
     if (piece < meta_.size() && meta_[piece].requested_from == p.key()) meta_[piece].requested_from = 0;
-}
-
-void Torrent::on_hash_message(Peer& p, const wire::Message& m) {
-    // BEP 52 hash requests: serve piece-layer hashes for v2 torrents we have.
-    (void)p;
-    (void)m;
 }
 
 // ---------------------------------------------------------------------------
@@ -349,11 +350,13 @@ void Torrent::start_networking() {
     if (!private_) session_.lsd_add(handshake_hash());
     next_dht_ = session_.now();
     MN_INFO("torrent", "{}: started", name_);
+    start_web_seeds();
 }
 
 void Torrent::stop_networking(bool) {
     if (!running_) return;
     running_ = false;
+    stop_web_seeds();
     trackers_->stop(session_.now());
     session_.lsd_remove(handshake_hash());
     for (auto& [k, p] : peers_) p->disconnect("torrent stopped");
@@ -397,6 +400,7 @@ void Torrent::start_check(bool full) {
     (void)full;
     bool was_running = running_;
     if (was_running) stop_networking(false);
+    hash_transfer_on_check();
     checking_ = true;
     check_progress_ = 0;
     needs_check_ = false;
@@ -500,6 +504,46 @@ void Torrent::set_file_priorities(std::vector<u8> prios) {
     dirty_ = true;
 }
 
+// Players need the start of a file (headers, first seconds) and often its end
+// (MP4 moov box, MKV cues) before they can play; after that, data in order.
+u32 Torrent::stream_head_pieces() const {
+    u64 pl = info_ ? std::max<u64>(info_->piece_length(), 1) : 1;
+    return static_cast<u32>(std::clamp<u64>((8ull << 20) / pl, 2, 64));
+}
+
+void Torrent::stream_file(int index) {
+    if (!info_ || index < 0 || static_cast<size_t>(index) >= info_->files().size() || info_->files()[static_cast<size_t>(index)].pad) return;
+    std::vector<u8> prios = file_prios_;
+    prios.resize(info_->files().size(), 4);
+    if (prios[static_cast<size_t>(index)] < 7) {
+        prios[static_cast<size_t>(index)] = 7;
+        set_file_priorities(std::move(prios));
+    }
+    stream_file_ = index;
+    update_stream();
+    if (user_paused_) resume();
+    if (!active_) force_start();  // the user is waiting to watch: don't queue it
+    for (auto& [k, p] : peers_) p->update_interest();
+    dirty_ = true;
+}
+
+void Torrent::update_stream() {
+    deadlines_.clear();
+    if (stream_file_ < 0 || !info_ || !layout_) return;
+    auto r = layout_->file_piece_range(static_cast<size_t>(stream_file_));
+    u32 first_missing = r.first;
+    while (first_missing < r.end && picker_.have(first_missing)) ++first_missing;
+    if (first_missing >= r.end && (r.empty() || picker_.have(r.end - 1))) {
+        stream_file_ = -1;  // complete
+        return;
+    }
+    u32 head_end = std::min(r.end, r.first + stream_head_pieces());
+    if (first_missing < head_end) deadlines_.push_back({first_missing, head_end});
+    if (r.end - 1 >= head_end && !picker_.have(r.end - 1)) deadlines_.push_back({r.end - 1, r.end});
+    u32 rest = std::max(first_missing, head_end);
+    if (rest < r.end - 1) deadlines_.push_back({rest, r.end - 1});
+}
+
 void Torrent::set_limits(i64 down, i64 up) {
     down_limit_ = std::max<i64>(0, down);
     up_limit_ = std::max<i64>(0, up);
@@ -564,6 +608,7 @@ void Torrent::apply_fix(FixKind fix) {
         case FixKind::raise_upload_limit: set_limits(down_limit_, 0); break;
         case FixKind::retry_error: resume(); break;
         case FixKind::recheck: recheck(); break;
+        case FixKind::fetch_piece_layers: retry_hash_transfer(); break;
         default: break;
     }
     dirty_ = true;
@@ -602,6 +647,12 @@ void Torrent::set_error(std::string msg, bool disk) {
 void Torrent::drop_utp_peers() {
     for (auto& [k, p] : peers_)
         if (p->is_utp()) p->disconnect("network changed", FailReason::reset);
+    sweep_peers();
+}
+
+void Torrent::drop_peers(std::string_view reason) {
+    for (auto& [k, p] : peers_)
+        if (!p->closed()) p->disconnect(std::string(reason), FailReason::reset);
     sweep_peers();
 }
 
@@ -646,7 +697,12 @@ bool Torrent::on_peer_connected(Peer& p) {
 
 void Torrent::on_peer_disconnected(Peer& p, FailReason why, bool was_active) {
     TimePoint now = session_.now();
-    if (p.outgoing()) {
+    // A duplicate closed in favour of a live connection to the same address
+    // says nothing about that address: keep its entry "connected".
+    bool duplicate = false;
+    for (const auto& [k, other] : peers_)
+        if (other.get() != &p && !other->closed() && other->endpoint() == p.endpoint()) duplicate = true;
+    if (p.outgoing() && !duplicate) {
         if (!was_active) {
             peer_list_.mark_failed(p.endpoint(), why, now);
             record_failure(why, now);
@@ -730,18 +786,23 @@ void Torrent::connect_more(TimePoint now) {
 // Data
 // ---------------------------------------------------------------------------
 void Torrent::on_block(Peer& p, wire::BlockRef b, ByteSpan data, bool requested) {
-    if (!info_ || !has_storage_) return;
     (void)requested;
-    if (data.size() != picker_.block_length(b)) return;
-    auto res = picker_.mark_received(b, p.key());
-    if (res != wire::ReceiveResult::accepted) return;
+    if (store_block(p.key(), &p, b, data)) contributors_[p.key()] = p.endpoint();
+}
+
+// The data path shared by peers and web seeds: picker, stats, end-game
+// cancels, disk write, then hashing when the piece is complete.
+bool Torrent::store_block(wire::PeerId who, const Peer* from, wire::BlockRef b, ByteSpan data) {
+    if (!info_ || !has_storage_) return false;
+    if (data.size() != picker_.block_length(b)) return false;
+    auto res = picker_.mark_received(b, who);
+    if (res != wire::ReceiveResult::accepted) return false;
     down_.add(data.size());
     total_down_ += data.size();
     last_payload_ = session_.now();
-    contributors_[p.key()] = p.endpoint();
     if (picker_.in_endgame())
         for (auto& [k, other] : peers_)
-            if (other.get() != &p) other->cancel_block(b);
+            if (other.get() != from) other->cancel_block(b);
     Bytes block(data.begin(), data.end());
     auto alive = session_.alive_token();
     session_.disk().async_write(storage_, b.piece, b.block * wire::block_size, std::move(block), [this, alive, b](Error e) {
@@ -753,6 +814,7 @@ void Torrent::on_block(Peer& p, wire::BlockRef b, ByteSpan data, bool requested)
         }
         if (picker_.mark_written(b)) on_piece_complete(b.piece);
     });
+    return true;
 }
 
 void Torrent::on_piece_complete(u32 piece) {
@@ -780,12 +842,18 @@ void Torrent::on_hash_result(u32 piece, Error err, const Hash20& v1, const std::
             auto r = layout_->file_piece_range(i);
             if (piece < r.first || piece >= r.end) continue;
             if (f.size <= info_->piece_length()) ok = storage::merkle::file_root(v2) == f.pieces_root;
-            else if (const auto* layer = info_->piece_layer(i))
+            else if (const auto* layer = known_piece_layer(i))
                 ok = piece - r.first < layer->size() &&
                      storage::merkle::piece_root(v2, f.size, info_->piece_length()) == (*layer)[piece - r.first];
+            else if (defer_v2_verdict(piece, i, v2))
+                return;  // the file's piece layer is still being fetched: verified when it arrives
             break;
         }
     }
+    apply_hash_verdict(piece, ok);
+}
+
+void Torrent::apply_hash_verdict(u32 piece, bool ok) {
     if (ok) {
         picker_.piece_passed(piece);
         for (auto& [k, p] : peers_) {
@@ -797,6 +865,7 @@ void Torrent::on_hash_result(u32 piece, Error err, const Hash20& v1, const std::
     } else {
         std::vector<wire::PeerId> who;
         picker_.piece_failed(piece, &who);
+        web_seeds_hash_failed(piece, who);  // web seeds back off; they're never banned by IP
         session_.disk().clear_piece(storage_, piece);
         failed_bytes_ += info_->piece_size(piece);
         for (auto id : who) {
@@ -915,6 +984,9 @@ void Torrent::pex_round(TimePoint now) {
 
 void Torrent::tick(TimePoint now) {
     sweep_peers();
+    downloading_peers_ = 0;
+    for (const auto& [k, p] : peers_)
+        if (!p->closed() && p->active() && p->am_interested() && !p->peer_choking()) ++downloading_peers_;
     down_.tick();
     up_.tick();
     down_hist_.push(static_cast<float>(down_.smooth()));
@@ -925,6 +997,7 @@ void Torrent::tick(TimePoint now) {
         if (is_seeding()) ++seeding_seconds_;
     }
     trackers_->tick(now);
+    if (stream_file_ >= 0) update_stream();
 
     // Auto resume: retry after transient errors.
     if (!error_.empty() && retry_at_ != TimePoint{} && now >= retry_at_ && !user_paused_) {
@@ -937,8 +1010,10 @@ void Torrent::tick(TimePoint now) {
     if (!running_) return;
 
     for (auto& [k, p] : peers_) p->tick(now);
+    for (auto& w : web_seed_conns_) w->tick(now);
     connect_more(now);
     if (!info_) metadata_round(now);
+    hash_round(now);  // BEP 52 piece layers (no-op unless some are missing)
     if (now - last_choke_ >= kChokeInterval) {
         last_choke_ = now;
         choke_round(now);
@@ -1079,7 +1154,8 @@ SwarmFacts Torrent::facts(TimePoint now) const {
     f.sources_pex = peer_list_.from(PeerSource::pex);
     f.sources_lsd = peer_list_.from(PeerSource::lsd);
     f.sources_incoming = peer_list_.from(PeerSource::incoming);
-    f.web_seeds = static_cast<int>(web_seeds_.size());
+    web_seed_facts(f);
+    hash_transfer_facts(f, now);
     f.auto_trackers_added = boost_rounds_ > 0;
 
     f.connect_attempts = static_cast<int>(attempts_.size());
@@ -1201,6 +1277,18 @@ TorrentDetail Torrent::detail(TimePoint now) const {
             fr.size = f.size;
             fr.priority = i < file_prios_.size() ? file_prios_[i] : 4;
             fr.media = is_media_path(f.path);
+            if (static_cast<int>(i) == stream_file_ && f.size > 0) {
+                fr.streaming = true;
+                auto sr = layout_->file_piece_range(i);
+                u32 head_end = std::min(sr.end, sr.first + stream_head_pieces());
+                u32 need = 0, got = 0;
+                for (u32 pc = sr.first; pc < head_end; ++pc, ++need) got += picker_.have(pc) ? 1 : 0;
+                if (sr.end - 1 >= head_end) {
+                    ++need;
+                    got += picker_.have(sr.end - 1) ? 1 : 0;
+                }
+                fr.stream_buffer = need ? static_cast<float>(got) / static_cast<float>(need) : 1.f;
+            }
             if (f.size > 0) {
                 auto range = layout_->file_piece_range(i);
                 u64 have = 0;
@@ -1276,6 +1364,7 @@ TorrentDetail Torrent::detail(TimePoint now) const {
         pr.state = describe_peer_state(pr);
         d.peers.push_back(std::move(pr));
     }
+    web_seed_rows(d, now);
     std::sort(d.peers.begin(), d.peers.end(), [](const PeerRow& a, const PeerRow& b) { return a.down_rate + a.up_rate > b.down_rate + b.up_rate; });
     for (const auto& s : trackers_->status()) {
         TrackerRow tr;

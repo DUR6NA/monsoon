@@ -343,9 +343,14 @@ void App::draw_files(Rect r, const TorrentRow& t, const engine::TorrentDetail* d
     float content_h = row_h * static_cast<float>(d->files.size()) + 16;
     u64 sid = ui_.id("files-scroll");
     float off = ui_.scroll_begin(sid, r, content_h);
-    std::vector<u8> prios;
-    for (const auto& f : d->files) prios.push_back(f.priority);
+    // Indexed by the torrent's file index (padding files aren't listed).
+    size_t nfiles = 0;
+    for (const auto& f : d->files) nfiles = std::max(nfiles, static_cast<size_t>(f.index) + 1);
+    std::vector<u8> prios(nfiles, 0);
+    for (const auto& f : d->files) prios[static_cast<size_t>(f.index)] = f.priority;
     bool changed = false;
+    // A "Play while downloading" waits for the start and end of the file.
+    if (pending_play_ && (pending_play_->first != t.id)) pending_play_.reset();
     for (size_t i = 0; i < d->files.size(); ++i) {
         const auto& f = d->files[i];
         Rect row{r.x + 36, r.y + 8 + row_h * static_cast<float>(i) - off, r.w - 72, row_h};
@@ -353,19 +358,38 @@ void App::draw_files(Rect r, const TorrentRow& t, const engine::TorrentDetail* d
         Rect in = row.inset({0, 10, 0, 10});
         bool on = f.priority > 0;
         if (ui_.checkbox(ui_.id(std::format("file{}", i)), Rect{in.x, in.y + 1, 18, 18}, on)) {
-            prios[i] = on ? 4 : 0;
+            prios[static_cast<size_t>(f.index)] = on ? 4 : 0;
             changed = true;
         }
         in.cut_left(30);
+        bool waiting = pending_play_ && pending_play_->second == f.index;
+        if (waiting && (f.progress >= 1.f || (f.streaming && f.stream_buffer >= 1.f))) {
+            pending_play_.reset();
+            waiting = false;
+            if (on_open_path) on_open_path(client_.file_path(t.id, f.index));
+        }
         if (f.media) {
             Rect act = in.cut_right(34).top(34);
-            if (ui_.icon_button(ui_.id(std::format("play{}", i)), act, Icon::play, f.progress >= 1.f ? "Play" : "Play while downloading") && on_open_path)
-                on_open_path(client_.file_path(t.id, f.index));
+            if (waiting) {
+                ui_.spinner(act.center(), 7, c.accent);
+                if (ui_.interact(ui_.id(std::format("play{}", i)), act).clicked) pending_play_.reset();
+            } else if (ui_.icon_button(ui_.id(std::format("play{}", i)), act, Icon::play, f.progress >= 1.f ? "Play" : "Play while downloading")) {
+                if (f.progress >= 1.f) {
+                    if (on_open_path) on_open_path(client_.file_path(t.id, f.index));
+                } else {
+                    client_.stream_file(t.id, f.index);
+                    pending_play_ = {t.id, f.index};
+                }
+            }
         }
         std::string name = f.path;
         if (auto s = name.find_last_of('/'); s != std::string::npos) name = name.substr(s + 1);
         Rect top = in.top(20);
-        p.text(top.right_part(150), std::format("{}  ·  {}", format_percent(f.progress, f.progress >= 1.f), format_bytes(f.size)), ty.small, c.text_faint, {HAlign::right});
+        if (waiting || (f.streaming && f.progress < 1.f))
+            p.text(top.right_part(150), f.stream_buffer < 1.f ? std::format("Buffering {}", format_percent(f.stream_buffer, false)) : std::format("Streaming · {}", format_percent(f.progress, false)),
+                   ty.small, c.accent, {HAlign::right});
+        else
+            p.text(top.right_part(150), std::format("{}  ·  {}", format_percent(f.progress, f.progress >= 1.f), format_bytes(f.size)), ty.small, c.text_faint, {HAlign::right});
         p.text(top.inset({0, 0, 156, 0}), name, ty.body_medium, on ? c.text : c.text_faint, {HAlign::left, VAlign::center, font::Ellipsis::middle});
         Rect line{in.x, in.bottom() - 4, in.w, 2};
         p.fill(line, c.surface4);

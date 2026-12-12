@@ -24,7 +24,7 @@ Each module is a static library in `src/<module>/` (`monsoon_<module>`, alias
 | `tracker` | HTTP and UDP trackers (BEP 3, 15, 23, 7, 48), per-torrent tracker manager (BEP 12 tiers), LSD (BEP 14), port mapping (NAT-PMP, PCP, UPnP IGD) | base, crypto |
 | `storage` | file layout, async disk I/O thread pool with write cache, piece hashing on the write path, recheck, part files, move/delete, v2 merkle trees (BEP 52) | base, crypto |
 | `wire`    | peer wire protocol codec (BEP 3, 6, 10, 9, 11, 21, 52, 55), MSE/PE encryption (RC4 + DH), piece picker | base, crypto |
-| `engine`  | metainfo (v1/v2/hybrid), magnet links, peer connections, torrents, session, rate limiting, choking, web seeds, queueing, resume data, **diagnostics** and **auto-management** | all of the above |
+| `engine`  | metainfo (v1/v2/hybrid), BEP 52 hash transfer, magnet links, peer connections (TCP, uTP, SOCKS5/HTTP proxies), torrents, session, rate limiting, choking, web seeds, streaming deadlines, queueing, resume data, RSS feeds and rules, torrent creation, **diagnostics** and **auto-management** | all of the above |
 | `font`    | TrueType/OpenType (glyf + CFF) parser, anti-aliased rasterizer, glyph atlas, text layout, system font fallback | base |
 | `gfx`     | GPU renderer: SDF rounded rects, borders, shadows, glyphs, AA paths and images; SDL_GPU backend (D3D12/Vulkan) and OpenGL 3.3 / GLES 3 fallback; PNG screenshots | base, font, SDL3 |
 | `ui`      | Monsoon's UI toolkit: layout, widgets, text input, tables, animation | gfx, font, base |

@@ -41,8 +41,9 @@ void App::draw_add_dialog() {
         if (ui_.button(ui_.id("add-browse"), browse, "Choose file", ButtonKind::secondary, Icon::file) && on_open_file) on_open_file();
         in.cut_top(18);
         if (!pv.ok) {
-            std::string_view hint = src.empty() ? "Monsoon checks every torrent for disguised programs and other red flags before downloading anything."
-                                                : pv.error;
+            // Both arms as string_view: mixing a literal and a std::string makes a temporary string.
+            std::string_view hint = src.empty() ? std::string_view("Monsoon checks every torrent for disguised programs and other red flags before downloading anything.")
+                                                : std::string_view(pv.error);
             auto lay = p.layout(hint, ty.body, in.w, {HAlign::left, VAlign::top, font::Ellipsis::none, font::Wrap::word, 0});
             p.draw_layout(*lay, {in.x, in.y}, src.empty() ? c.text_muted : c.problem);
             return;

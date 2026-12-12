@@ -296,6 +296,7 @@ struct HttpClient::Shared : std::enable_shared_from_this<HttpClient::Shared> {
     std::unique_ptr<Conn> take_pooled(const std::string& key);
     void put_pooled(const std::string& key, std::unique_ptr<Conn> c, Duration idle_for);
     Error stream_chunk(const std::shared_ptr<HttpJob>& job, ByteSpan d, TimePoint dl);
+    void stream_head(const std::shared_ptr<HttpJob>& job, const Head& head);
 };
 
 // ---------------------------------------------------------------------------
@@ -538,8 +539,19 @@ void HttpClient::Shared::put_pooled(const std::string& key, std::unique_ptr<Conn
     ++pool_count;
 }
 
+namespace {
+// LAN hosts (routers for UPnP, LAN trackers) never go through the proxy; it
+// couldn't reach them. Loopback still may (a local proxy can serve local hosts).
+bool bypasses_proxy(const std::string& host) {
+    std::string h = host;
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']') h = h.substr(1, h.size() - 2);
+    auto ip = IpAddress::parse(h);
+    return ip && (ip->is_private() || ip->is_link_local());
+}
+}  // namespace
+
 Error HttpClient::Shared::open_conn(HttpJob& job, const Url& url, TimePoint dl, std::unique_ptr<Conn>& out) {
-    const ProxyConfig* px = job.proxy && job.proxy->enabled() ? &*job.proxy : nullptr;
+    const ProxyConfig* px = job.proxy && job.proxy->enabled() && !bypasses_proxy(url.host) ? &*job.proxy : nullptr;
     const bool https = url.scheme == "https";
     auto conn = std::make_unique<Conn>();
 
@@ -675,6 +687,20 @@ Error HttpClient::Shared::stream_chunk(const std::shared_ptr<HttpJob>& jobp, Byt
     return {};
 }
 
+void HttpClient::Shared::stream_head(const std::shared_ptr<HttpJob>& jobp, const Head& head) {
+    // Posted before any chunk of this response, so a rejection is seen first.
+    auto self = shared_from_this();
+    core.post([self, jobp, status = head.status, headers = head.headers] {
+        HttpJob& j = *jobp;
+        if (self->destroyed.load() || j.cancelled.load() || j.consumer_abort.load() || !j.req.on_stream_head) return;
+        if (!j.req.on_stream_head(status, headers)) {
+            j.consumer_abort.store(true);
+            j.interrupt();
+            j.flow_cv.notify_all();
+        }
+    });
+}
+
 HttpResponse HttpClient::Shared::execute(const std::shared_ptr<HttpJob>& jobp) {
     HttpJob& job = *jobp;
     const TimePoint start = Clock::now();
@@ -709,7 +735,7 @@ HttpResponse HttpClient::Shared::execute(const std::shared_ptr<HttpJob>& jobp) {
         resp.headers.clear();
         resp.body.clear();
 
-        const ProxyConfig* px = job.proxy && job.proxy->enabled() ? &*job.proxy : nullptr;
+        const ProxyConfig* px = job.proxy && job.proxy->enabled() && !bypasses_proxy(url->host) ? &*job.proxy : nullptr;
         const bool https = url->scheme == "https";
         const bool absolute_form = px && px->type == ProxyConfig::Type::http_connect && !https;
         const std::string key = url->scheme + "|" + url->host + "|" + std::to_string(url->port) + "|" +
@@ -823,6 +849,7 @@ HttpResponse HttpClient::Shared::execute(const std::shared_ptr<HttpJob>& jobp) {
         // Body.
         const bool success = head.status >= 200 && head.status < 300;
         const bool stream = !next && success && job.req.on_body_chunk != nullptr;
+        if (stream && job.req.on_stream_head) stream_head(jobp, head);
         size_t received = 0;
         size_t discard_cap = next ? kRedirectDrainMax : job.req.max_body;
         bool body_complete = false;

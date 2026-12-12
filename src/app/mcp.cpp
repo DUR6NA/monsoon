@@ -62,6 +62,7 @@ constexpr FixName kFixes[] = {
     {FixKind::retry_error, "retry"},
     {FixKind::recheck, "recheck"},
     {FixKind::enable_dht, "enable_dht"},
+    {FixKind::fetch_piece_layers, "fetch_piece_layers"},
 };
 const char* fix_name(FixKind k) {
     for (const auto& f : kFixes)
@@ -285,10 +286,81 @@ Json McpServer::tools_list() const {
     }
     {
         Json p = Json::object();
+        p.set("id", str_schema("Torrent id or name."));
+        p.set("file_index", num_schema("Index of the file (from get_torrent files[].index)."));
+        tools.push(tool("stream_file", "Play while downloading",
+                        "Prepare a file for playback while it downloads: its start and end are fetched first, then the "
+                        "rest in order, and the torrent starts now. get_torrent shows stream_buffer reaching 100% when a "
+                        "player can open it.",
+                        std::move(p), {"id", "file_index"}, false));
+    }
+    {
+        Json p = Json::object();
         p.set("download_kbps", num_schema("Global download limit in KB/s; 0 removes the limit."));
         p.set("upload_kbps", num_schema("Global upload limit in KB/s; 0 removes the limit."));
         p.set("slow_mode", bool_schema("Turn slow mode (alternative speed limits) on or off."));
         tools.push(tool("set_speed_limits", "Speed limits", "Change global speed limits or toggle slow mode.", std::move(p), {}, false));
+    }
+    // RSS feeds and rules.
+    {
+        Json p = Json::object();
+        p.set("refresh", bool_schema("Check every feed for new items first (rules then download new matches)."));
+        tools.push(tool("list_feeds", "RSS feeds and rules",
+                        "RSS feeds (status, newest items, which rule would take each item) and the auto-download rules.",
+                        std::move(p), {}, false));
+    }
+    {
+        Json p = Json::object();
+        p.set("url", str_schema("Feed address (http or https)."));
+        tools.push(tool("add_feed", "Follow a feed", "Follow an RSS/Atom/Torznab feed. Its current items are listed but not downloaded.",
+                        std::move(p), {"url"}, false));
+    }
+    {
+        Json p = Json::object();
+        p.set("url", str_schema("Feed address, as listed by list_feeds."));
+        tools.push(tool("remove_feed", "Unfollow a feed", "Stop following a feed.", std::move(p), {"url"}, false, true));
+    }
+    {
+        Json p = Json::object();
+        p.set("name", str_schema("Rule name (also used to update an existing rule)."));
+        p.set("look_for", str_schema("Words that must all be in the title; '|' separates alternatives, e.g. \"show 1080p|2160p\"."));
+        p.set("skip", str_schema("Titles with any of these words are ignored."));
+        p.set("episodes", str_schema("Optional episode filter: \"1x01-\" (season 1 on), \"2x\" (all of season 2), separated by ';'."));
+        p.set("each_episode_once", bool_schema("Skip other releases of an episode already downloaded (default true)."));
+        Json feeds = Json::object();
+        feeds.set("type", "array");
+        feeds.set("description", "Feed URLs this rule watches; omit or empty for all feeds.");
+        Json fi = Json::object();
+        fi.set("type", "string");
+        feeds.set("items", std::move(fi));
+        p.set("feeds", std::move(feeds));
+        p.set("save_path", str_schema("Folder for its downloads; omit for the default."));
+        p.set("category", str_schema("Category label."));
+        p.set("add_paused", bool_schema("Add matches paused."));
+        p.set("enabled", bool_schema("Default true."));
+        p.set("rename_from", str_schema("When renaming an existing rule: its current name."));
+        tools.push(tool("set_rss_rule", "Auto-download rule",
+                        "Create or update a rule that downloads new matching feed items as they appear. Returns how many items "
+                        "already in the feeds match (use run_rss_rule to download those).",
+                        std::move(p), {"name", "look_for"}, false));
+    }
+    {
+        Json p = Json::object();
+        p.set("name", str_schema("Rule name."));
+        tools.push(tool("remove_rss_rule", "Delete a rule", "Delete an auto-download rule.", std::move(p), {"name"}, false, true));
+    }
+    {
+        Json p = Json::object();
+        p.set("name", str_schema("Rule name."));
+        tools.push(tool("run_rss_rule", "Download a rule's matches now",
+                        "Download every item already in the feeds that the rule matches (normally rules only take new items).",
+                        std::move(p), {"name"}, false));
+    }
+    {
+        Json p = Json::object();
+        p.set("feed_url", str_schema("Feed address."));
+        p.set("item", str_schema("The item's key from list_feeds, or a unique part of its title."));
+        tools.push(tool("download_feed_item", "Download a feed item", "Add one feed item as a torrent.", std::move(p), {"feed_url", "item"}, false));
     }
     tools.push(tool("session_status", "Session status",
                     "Overall status: total speeds, number of torrents by state, network reachability, port forwarding, DHT "
@@ -392,6 +464,8 @@ Json McpServer::call_tool(const std::string& name, const Json& args, bool& tool_
                 x.set("size_bytes", f.size);
                 x.set("progress_percent", std::round(f.progress * 1000.0) / 10.0);
                 x.set("priority", static_cast<int>(f.priority));
+                if (f.media) x.set("playable", true);
+                if (f.streaming) x.set("stream_buffer_percent", std::round(f.stream_buffer * 100.0));
                 files.push(std::move(x));
             }
             j.set("files", std::move(files));
@@ -422,6 +496,22 @@ Json McpServer::call_tool(const std::string& name, const Json& args, bool& tool_
                 Json sf = Json::array();
                 for (const auto& n : d.safety) sf.push(n.title + ": " + n.detail);
                 j.set("safety_warnings", std::move(sf));
+            }
+            if (!d.web_seeds.empty()) {
+                Json ws = Json::array();
+                for (const auto& url : d.web_seeds) {
+                    Json x = Json::object();
+                    x.set("url", url);
+                    x.set("status", std::string("Stopped"));
+                    x.set("down_rate", format_rate(0));
+                    for (const auto& p : d.peers)
+                        if (p.web_seed && p.address == url) {
+                            x.set("status", p.state);
+                            x.set("down_rate", format_rate(p.down_rate));
+                        }
+                    ws.push(std::move(x));
+                }
+                j.set("web_seeds", std::move(ws));
             }
             j.set("magnet", d.magnet);
         }
@@ -529,6 +619,153 @@ Json McpServer::call_tool(const std::string& name, const Json& args, bool& tool_
         settle({});
         return text_result(std::format("Done: {} → {}.", name, t->name));
     }
+    if (name == "list_feeds") {
+        if (args.get_bool("refresh", false)) {
+            // Check every feed now and wait (briefly) for the answers.
+            client_.rss_refresh("");
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            for (int i = 0; i < 60; ++i) {
+                auto s = client_.snapshot();
+                bool busy = false;
+                if (s->rss)
+                    for (const auto& f : s->rss->feeds) busy |= f.refreshing;
+                if (!busy) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));  // rule downloads, next snapshot
+            snap = client_.snapshot();
+        }
+        Json out = Json::object();
+        Json feeds = Json::array();
+        std::string text;
+        i64 now = snap->unix_time;
+        if (snap->rss) {
+            for (const auto& f : snap->rss->feeds) {
+                Json fj = Json::object();
+                fj.set("url", f.url);
+                fj.set("title", f.title);
+                fj.set("enabled", f.enabled);
+                fj.set("status", !f.enabled ? "off" : f.refreshing ? "updating" : !f.error.empty() ? "error" : "ok");
+                if (!f.error.empty()) fj.set("error", f.error);
+                if (f.last_refresh) fj.set("updated_minutes_ago", (now - f.last_refresh) / 60);
+                fj.set("item_count", static_cast<int>(f.items.size()));
+                Json items = Json::array();
+                for (size_t i = 0; i < f.items.size() && i < 15; ++i) {
+                    const auto& it = f.items[i];
+                    Json ij = Json::object();
+                    ij.set("key", it.key);
+                    ij.set("title", it.title);
+                    if (it.pub_date) ij.set("hours_ago", (now - it.pub_date) / 3600);
+                    if (it.size) ij.set("size", format_bytes(it.size));
+                    if (it.seeders >= 0) ij.set("seeders", it.seeders);
+                    if (it.downloaded) ij.set("downloaded", true);
+                    if (!it.rule.empty()) ij.set("rule", it.rule);
+                    items.push(std::move(ij));
+                }
+                fj.set("newest_items", std::move(items));
+                feeds.push(std::move(fj));
+                text += std::format("{} ({}): {} items{}\n", f.title, f.url, f.items.size(), f.error.empty() ? "" : ", error: " + f.error);
+            }
+        }
+        out.set("feeds", std::move(feeds));
+        Json rules = Json::array();
+        if (snap->rss)
+            for (const auto& r : snap->rss->rules) {
+                Json rj = r.to_json();
+                rules.push(std::move(rj));
+                text += std::format("Rule {}: look for \"{}\"{}\n", r.name, r.must_contain, r.enabled ? "" : " (off)");
+            }
+        out.set("rules", std::move(rules));
+        if (text.empty()) text = "No feeds or rules yet.";
+        return text_result(text, std::move(out));
+    }
+    if (name == "add_feed") {
+        if (Error e = client_.rss_add_feed(args.get_string("url", ""))) return fail(e.message());
+        settle({});
+        return text_result("Following it. Its items appear in list_feeds once it has been read (a few seconds).");
+    }
+    if (name == "remove_feed") {
+        client_.rss_remove_feed(args.get_string("url", ""));
+        settle({});
+        return text_result("Removed the feed.");
+    }
+    if (name == "set_rss_rule") {
+        engine::RssRule r;
+        std::string old = args.get_string("rename_from", args.get_string("name", ""));
+        if (snap->rss)
+            for (const auto& x : snap->rss->rules)
+                if (x.name == old) r = x;  // keep settings the call doesn't mention
+        r.name = args.get_string("name", "");
+        r.must_contain = args.get_string("look_for", r.must_contain);
+        r.must_not_contain = args.get_string("skip", r.must_not_contain);
+        r.episode_filter = args.get_string("episodes", r.episode_filter);
+        r.smart_episode = args.get_bool("each_episode_once", r.smart_episode);
+        r.save_path = args.get_string("save_path", r.save_path);
+        r.category = args.get_string("category", r.category);
+        r.add_paused = args.get_bool("add_paused", r.add_paused);
+        r.enabled = args.get_bool("enabled", r.enabled);
+        if (const Json* fl = args.find("feeds"); fl && fl->is_array()) {
+            r.feeds.clear();
+            for (const auto& u : fl->as_array())
+                if (u.is_string()) r.feeds.push_back(u.as_string());
+        }
+        if (Error e = client_.rss_set_rule(r, old)) return fail(e.message());
+        int matches = 0;
+        if (snap->rss)
+            for (const auto& f : snap->rss->feeds)
+                for (const auto& it : f.items) {
+                    engine::FeedItem fi;
+                    fi.title = it.title;
+                    fi.link = it.link;
+                    fi.guid = it.key;
+                    if (!it.downloaded && r.matches(fi, f.url)) ++matches;
+                }
+        settle({});
+        return text_result(std::format("Saved rule \"{}\". {} item{} already in the feeds match; new matches download automatically.", r.name,
+                                       matches, matches == 1 ? "" : "s"));
+    }
+    if (name == "remove_rss_rule") {
+        client_.rss_remove_rule(args.get_string("name", ""));
+        settle({});
+        return text_result("Deleted the rule.");
+    }
+    if (name == "run_rss_rule") {
+        int n = client_.rss_download_matching(args.get_string("name", ""));
+        settle({});
+        return text_result(std::format("Added {} torrent{}.", n, n == 1 ? "" : "s"));
+    }
+    if (name == "download_feed_item") {
+        std::string feed = args.get_string("feed_url", ""), want = args.get_string("item", "");
+        std::string key;
+        if (snap->rss)
+            for (const auto& f : snap->rss->feeds) {
+                if (f.url != feed) continue;
+                for (const auto& it : f.items) {
+                    if (it.key == want) {
+                        key = it.key;
+                        break;
+                    }
+                    if (icontains(it.title, want)) {
+                        if (!key.empty()) return fail("More than one item matches \"" + want + "\"; use its key.");
+                        key = it.key;
+                    }
+                }
+            }
+        if (key.empty()) return fail("No item in that feed matches \"" + want + "\".");
+        if (Error e = client_.rss_download(feed, key)) return fail(e.message());
+        settle({});
+        return text_result("Added it.");
+    }
+    if (name == "stream_file") {
+        const auto* t = find(id);
+        if (!t) return fail("No single torrent matches \"" + id + "\".");
+        i64 idx = args.get_int("file_index", -1);
+        if (idx < 0) return fail("file_index is required.");
+        client_.stream_file(t->id, static_cast<int>(idx));
+        settle({});
+        return text_result(std::format("Streaming file {} of {}: its start and end come first. Path: {}", idx, t->name,
+                                       client_.file_path(t->id, static_cast<int>(idx))));
+    }
     if (name == "set_file_priorities") {
         const auto* t = find(id);
         if (!t) return fail("No single torrent matches \"" + id + "\".");
@@ -591,6 +828,8 @@ Json McpServer::call_tool(const std::string& name, const Json& args, bool& tool_
         net.set("dht_nodes", snap->net.dht_nodes + snap->net.dht_nodes_v6);
         net.set("connections", snap->net.connections);
         net.set("vpn_ok", snap->net.vpn_ok);
+        net.set("proxy", snap->net.proxy);
+        if (!snap->net.proxy_error.empty()) net.set("proxy_error", snap->net.proxy_error);
         j.set("network", std::move(net));
         Json disk = Json::object();
         disk.set("free_space", format_bytes(snap->disk.free_space));

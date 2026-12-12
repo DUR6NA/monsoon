@@ -35,6 +35,8 @@ public:
 
     // Optional maximum length in bytes (0 = unlimited).
     size_t max_bytes = 0;
+    // Passwords: drawn as dots, no copy/cut, word movement treats it as one word.
+    bool secret = false;
 
 private:
     size_t prev_cp(size_t i) const;

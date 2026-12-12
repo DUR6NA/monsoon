@@ -53,6 +53,7 @@ Json settings_to_json(const Settings& s) {
     Json dl = Json::object();
     dl.set("download_dir", s.download_dir);
     dl.set("use_incomplete_dir", s.use_incomplete_dir);
+    dl.set("keep_awake", s.keep_awake);
     dl.set("incomplete_dir", s.incomplete_dir);
     dl.set("start_paused", s.start_paused);
     dl.set("preallocate", s.preallocate);
@@ -128,6 +129,8 @@ Json settings_to_json(const Settings& s) {
     ui.set("theme", s.theme);
     ui.set("accent", s.accent);
     ui.set("notifications", s.notifications);
+    ui.set("close_to_tray", s.close_to_tray);
+    ui.set("tray_hint_shown", s.tray_hint_shown);
     ui.set("ui_scale", static_cast<double>(s.ui_scale));
     j.set("interface", std::move(ui));
     return j;
@@ -143,6 +146,7 @@ Settings settings_from_json(const Json& j) {
     const Json& dl = sec("downloads");
     s.download_dir = dl.get_string("download_dir", s.download_dir);
     s.use_incomplete_dir = dl.get_bool("use_incomplete_dir", s.use_incomplete_dir);
+    s.keep_awake = dl.get_bool("keep_awake", s.keep_awake);
     s.incomplete_dir = dl.get_string("incomplete_dir", s.incomplete_dir);
     s.start_paused = dl.get_bool("start_paused", s.start_paused);
     s.preallocate = dl.get_bool("preallocate", s.preallocate);
@@ -213,6 +217,8 @@ Settings settings_from_json(const Json& j) {
     s.theme = ui.get_string("theme", s.theme);
     s.accent = ui.get_string("accent", s.accent);
     s.notifications = ui.get_bool("notifications", s.notifications);
+    s.close_to_tray = ui.get_bool("close_to_tray", s.close_to_tray);
+    s.tray_hint_shown = ui.get_bool("tray_hint_shown", s.tray_hint_shown);
     s.ui_scale = static_cast<float>(ui.get_number("ui_scale", s.ui_scale));
     sanitize(s);
     return s;

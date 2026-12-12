@@ -113,6 +113,19 @@ void Peer::send(Bytes data) {
     send_raw(std::move(data));
 }
 
+// This peer's share of the tightest download limit on its path (bytes/s), 0 if unlimited.
+i64 Peer::download_share() const {
+    double best = 0;
+    auto consider = [&](i64 limit, int peers) {
+        if (limit <= 0) return;
+        double s = static_cast<double>(limit) / std::max(1, peers);
+        if (best == 0 || s < best) best = s;
+    };
+    consider(session_.effective_down_limit(), session_.downloading_peers());
+    if (torrent_) consider(torrent_->own_down_limit(), torrent_->downloading_peers());
+    return static_cast<i64>(best);
+}
+
 void Peer::charge_download(size_t n) {
     std::vector<RateLimiter::Id> path = torrent_ ? torrent_->download_path() : std::vector<RateLimiter::Id>{session_.global_down()};
     auto& lim = session_.limiter_down();
@@ -124,7 +137,9 @@ void Peer::charge_download(size_t n) {
         lim.wait(key_ * 2, path, 1, [this, alive](i64) {
             if (!*alive) return;
             waiting_download_quota_ = false;
-            if (!closed_) transport_->set_read_paused(false);
+            if (closed_) return;
+            transport_->set_read_paused(false);
+            fill_requests();  // requests are held back while over the limit
         });
     }
 }
@@ -247,9 +262,21 @@ void Peer::on_handshake_info_hash(const Hash20& ih) {
         return;
     }
     info_hash_ = ih;
+    // BEP 52 upgrade: an incoming peer greeting a hybrid torrent with the v1
+    // hash and the v2 bit set gets the v2 hash back, making this a v2
+    // connection (hash requests allowed; libtorrent requires it).
+    const InfoHashes& hs = torrent_->info_hashes();
+    if (!opts_.outgoing && !sent_handshake_ && hs.v1 && hs.v2 && ih == *hs.v1 && parser_.handshake().supports_v2())
+        info_hash_ = hs.v2_truncated();
     if (torrent_->has_metadata()) parser_.set_num_pieces(torrent_->num_pieces());
     if (!sent_handshake_) send_handshake();
 }
+
+bool Peer::v2_connection() const {
+    return torrent_ && torrent_->info_hashes().has_v2() && info_hash_ == torrent_->info_hashes().v2_truncated();
+}
+
+size_t Peer::send_queue_bytes() const { return transport_ ? transport_->queued_bytes() : 0; }
 
 void Peer::on_handshake_complete() {
     const auto& hs = parser_.handshake();
@@ -538,6 +565,31 @@ void Peer::request_metadata_piece(u32 piece) {
     send(std::move(out));
 }
 
+void Peer::send_hash_request(const wire::HashRequest& req) {
+    if (closed_ || state_ != State::active) return;
+    Bytes out;
+    wire::encode_hash_request(out, req);
+    send(std::move(out));
+}
+
+void Peer::send_hashes(const wire::HashRequest& req, std::span<const Hash32> hashes) {
+    if (closed_ || state_ != State::active) return;
+    Bytes out;
+    out.reserve(53 + hashes.size() * 32);
+    Bytes list;
+    list.reserve(hashes.size() * 32);
+    for (const auto& h : hashes) list.insert(list.end(), h.bytes.begin(), h.bytes.end());
+    wire::encode_hashes(out, req, ByteSpan(list));
+    send(std::move(out));
+}
+
+void Peer::send_hash_reject(const wire::HashRequest& req) {
+    if (closed_ || state_ != State::active) return;
+    Bytes out;
+    wire::encode_hash_reject(out, req);
+    send(std::move(out));
+}
+
 void Peer::send_pex(const wire::PexMessage& msg) {
     if (!ext_pex_ || closed_ || (msg.added.empty() && msg.dropped.empty())) return;
     Bytes out;
@@ -569,6 +621,15 @@ void Peer::fill_requests() {
     double rate = std::max(down_.smooth(), 16.0 * 1024);
     size_t target = static_cast<size_t>(rate * 2.0 / wire::block_size) + 4;
     target = std::clamp<size_t>(target, snubbed_ ? 1 : 4, std::min<size_t>(their_reqq_, 400));
+    // Download limits: peers send what we request, so the limit is enforced by
+    // requesting, not just by pausing reads (data in flight would arrive anyway,
+    // buffered by the OS). Each peer may have about a second of its share of
+    // the limit outstanding, and nothing new is asked for while over budget.
+    if (i64 share = download_share(); share > 0) {
+        if (!session_.limiter_down().available(torrent_->download_path())) return;
+        size_t cap = static_cast<size_t>(std::max<i64>(1, share / static_cast<i64>(wire::block_size)));
+        target = std::min(target, cap);
+    }
     if (requests_.size() >= target) return;
     wire::PickOptions o;
     o.speed = rate > 1024.0 * 1024 ? wire::SpeedClass::fast : rate > 64.0 * 1024 ? wire::SpeedClass::medium : wire::SpeedClass::slow;

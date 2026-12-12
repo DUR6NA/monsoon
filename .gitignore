@@ -5,3 +5,4 @@ out/
 *.user
 CMakeUserPresets.json
 /vcpkg_installed/
+__pycache__/

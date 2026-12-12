@@ -30,6 +30,7 @@ struct Settings {
     std::string incomplete_dir;         // move to download_dir when complete
     bool start_paused = false;
     bool preallocate = false;
+    bool keep_awake = true;             // don't let the computer sleep while downloading
     bool create_subfolder = true;
     bool confirm_delete = true;
     bool safety_scan = true;            // warn about executables in media torrents etc.
@@ -92,6 +93,8 @@ struct Settings {
     std::string theme = "system";       // "system", "dark", "light"
     std::string accent = "teal";
     bool notifications = true;
+    bool close_to_tray = true;          // closing the window keeps Monsoon running in the tray
+    bool tray_hint_shown = false;       // "still running in the tray" was shown once
     float ui_scale = 1.0f;
 };
 

@@ -76,8 +76,8 @@ struct Parser {
         return -1;
     }
     bool hex4(u32& out) {
+        out = 0;  // defined on every path
         if (i + 4 > s.size()) return fail("short \\u escape");
-        out = 0;
         for (int k = 0; k < 4; ++k) {
             int h = hexv(s[i + k]);
             if (h < 0) return fail("bad \\u escape");
@@ -212,7 +212,7 @@ struct Parser {
             ok = lit("null");
             out = Json();
         } else {
-            double d;
+            double d = 0;  // num() leaves it unset when it fails
             ok = num(d);
             out = Json(d);
         }

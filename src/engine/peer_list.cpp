@@ -126,6 +126,8 @@ Duration PeerList::backoff(const PeerEntry& p) const {
 
 bool PeerList::eligible(const PeerEntry& p, TimePoint now) const {
     if (p.banned || p.connected || !p.connectable) return false;
+    // One attempt at a time (a lost callback can't block the peer for more than a minute).
+    if (p.connecting && now - p.last_attempt < std::chrono::seconds(60)) return false;
     if (p.failcount >= limits_.max_failcount) return false;
     if (seeding_ && p.seed) return false;  // two seeds have nothing to trade
     if (p.last_attempt != TimePoint{} && now - p.last_attempt < backoff(p)) return false;
@@ -160,12 +162,16 @@ int PeerList::count_candidates(TimePoint now) const {
 }
 
 void PeerList::mark_attempt(const Endpoint& ep, TimePoint now) {
-    if (auto* p = find(ep)) p->last_attempt = now;
+    if (auto* p = find(ep)) {
+        p->last_attempt = now;
+        p->connecting = true;
+    }
 }
 
 void PeerList::mark_connected(const Endpoint& ep, TimePoint now) {
     if (auto* p = find(ep)) {
         p->connected = true;
+        p->connecting = false;
         p->ever_connected = true;
         p->failcount = 0;
         p->last_seen = now;
@@ -175,6 +181,7 @@ void PeerList::mark_connected(const Endpoint& ep, TimePoint now) {
 void PeerList::mark_failed(const Endpoint& ep, FailReason why, TimePoint now) {
     if (auto* p = find(ep)) {
         p->connected = false;
+        p->connecting = false;
         p->failcount++;
         p->last_fail = why;
         p->last_attempt = now;
@@ -184,6 +191,7 @@ void PeerList::mark_failed(const Endpoint& ep, FailReason why, TimePoint now) {
 void PeerList::mark_disconnected(const Endpoint& ep, TimePoint now, bool was_useful) {
     if (auto* p = find(ep)) {
         p->connected = false;
+        p->connecting = false;
         p->last_attempt = now;
         // Peers that gave us nothing wait a little before we retry.
         if (!was_useful) p->failcount = std::max(p->failcount, 1);

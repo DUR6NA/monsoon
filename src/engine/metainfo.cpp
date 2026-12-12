@@ -116,6 +116,16 @@ bool TorrentInfo::set_piece_layer(size_t file_index, std::vector<Hash32> layer) 
     return true;
 }
 
+bool TorrentInfo::set_verified_piece_layer(size_t file_index, std::vector<Hash32> layer) {
+    if (file_index >= files_.size()) return false;
+    const FileInfo& f = files_[file_index];
+    if (f.pad || f.pieces_root.is_zero() || f.size <= piece_length_) return false;
+    if (layer.size() != (f.size + piece_length_ - 1) / piece_length_) return false;
+    if (piece_layers_.size() < files_.size()) piece_layers_.resize(files_.size());
+    piece_layers_[file_index] = std::move(layer);
+    return true;
+}
+
 bool TorrentInfo::parse_v1_files(const BValue& info, Error& err) {
     const BValue::List* list = info.get_list("files");
     if (!list) {

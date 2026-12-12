@@ -48,6 +48,12 @@ struct HttpRequest {
     // collected into HttpResponse::body. Return false to abort (the final
     // callback reports Errc::aborted). Non-2xx bodies are always collected.
     std::function<bool(ByteSpan)> on_body_chunk;
+    // Streaming only: receives the status and headers of the final 2xx
+    // response on the loop thread, before its first body chunk (so a consumer
+    // can validate e.g. 206 / Content-Range before using any bytes). Return
+    // false to abort: no chunks follow and the final callback reports
+    // Errc::aborted.
+    std::function<bool(int status, const std::vector<std::pair<std::string, std::string>>& headers)> on_stream_head;
     bool verify_tls = true;
     // Optional: restrict to one network interface (see ConnectOptions).
     std::string bind_interface;

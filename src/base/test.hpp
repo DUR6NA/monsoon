@@ -42,6 +42,13 @@ std::string show(const T& v) {
     }
 }
 
+// A function rather than locals in the macro: temporaries in the arguments (e.g.
+// CHECK_EQ(*v.get_int("x"), 42) on a returned optional) live until the comparison is done.
+template <class A, class B>
+void check_eq(const A& a, const B& b, const char* file, int line, const char* expr) {
+    if (!(a == b)) report_failure(file, line, std::string(expr) + ": " + show(a) + " != " + show(b));
+}
+
 }  // namespace mn::test
 
 #define MN_TEST_CAT2(a, b) a##b
@@ -56,15 +63,7 @@ std::string show(const T& v) {
     do {                                                                               \
         if (!(cond)) ::mn::test::report_failure(__FILE__, __LINE__, "CHECK(" #cond ")"); \
     } while (0)
-#define CHECK_EQ(a, b)                                                                 \
-    do {                                                                               \
-        auto&& mn_a_ = (a);                                                            \
-        auto&& mn_b_ = (b);                                                            \
-        if (!(mn_a_ == mn_b_))                                                         \
-            ::mn::test::report_failure(__FILE__, __LINE__,                             \
-                                       "CHECK_EQ(" #a ", " #b "): " + ::mn::test::show(mn_a_) + \
-                                           " != " + ::mn::test::show(mn_b_));          \
-    } while (0)
+#define CHECK_EQ(a, b) ::mn::test::check_eq((a), (b), __FILE__, __LINE__, "CHECK_EQ(" #a ", " #b ")")
 #define REQUIRE(cond)                                                                  \
     do {                                                                               \
         if (!(cond)) {                                                                 \

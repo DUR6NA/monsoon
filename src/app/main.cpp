@@ -9,7 +9,8 @@
 //                                          running app, starting it minimized if needed)
 //   --state DIR                            separate profile: own state, own instance and agent channel
 //   monsoon --headless                     engine + agent channel, no window (servers)
-//   monsoon --minimized                    start with the window minimized
+//   monsoon --minimized                    start minimized (hidden in the tray when "keep running
+//                                          in the tray" is on)
 //   monsoon --quit                         ask the running Monsoon to exit
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -31,6 +32,7 @@
 #include "app/demo.hpp"
 #include "app/mcp.hpp"
 #include "app/platform.hpp"
+#include "app/tray.hpp"
 #include "base/log.hpp"
 #include "base/strings.hpp"
 #include "engine/client.hpp"
@@ -69,6 +71,8 @@ struct Options {
     bool settings = false;
     int settings_section = -1;
     bool add = false;
+    std::string page;    // --page feeds|rules|create
+    std::string create;  // --create PATH: open Create torrent and start hashing PATH
     int frames = 45;  // lets enter animations settle before a screenshot
     gfx::Backend backend = gfx::Backend::automatic;
     std::vector<std::string> inputs;
@@ -107,6 +111,8 @@ Options parse_args(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') o.settings_section = std::atoi(argv[++i]);
         }
         else if (a == "--add") o.add = true;
+        else if (a == "--page") o.page = next();
+        else if (a == "--create") o.create = next();
         else if (a == "--frames") o.frames = std::max(1, std::atoi(next().c_str()));
         else if (a == "--engine") o.engine = true;
         else if (a == "--state") o.state = next();
@@ -184,6 +190,7 @@ struct MainQueue {
 };
 MainQueue g_main;
 app::App* g_app = nullptr;  // main thread only
+app::TrayController* g_tray = nullptr;  // main thread only
 
 void style_native_titlebar(SDL_Window* w, bool dark, ui::Color bg) {
 #ifdef _WIN32
@@ -207,6 +214,28 @@ struct Window {
     std::unique_ptr<gfx::Renderer> renderer;
 };
 
+// Title bar / taskbar / dock icon: the same mark as the sidebar and the tray,
+// drawn at several sizes so the system can pick a sharp one.
+void set_window_icon(SDL_Window* window) {
+    auto surface_of = [](const app::Rgba& img) -> SDL_Surface* {
+        SDL_Surface* s = SDL_CreateSurface(img.width, img.height, SDL_PIXELFORMAT_RGBA32);
+        if (!s) return nullptr;
+        for (int y = 0; y < img.height; ++y)
+            std::memcpy(static_cast<u8*>(s->pixels) + static_cast<size_t>(y) * static_cast<size_t>(s->pitch),
+                        img.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(img.width) * 4, static_cast<size_t>(img.width) * 4);
+        return s;
+    };
+    SDL_Surface* icon = surface_of(app::render_mark(256, false));
+    if (!icon) return;
+    for (int size : {16, 24, 32, 48, 64, 128})
+        if (SDL_Surface* alt = surface_of(app::render_mark(size, false))) {
+            SDL_AddSurfaceAlternateImage(icon, alt);
+            SDL_DestroySurface(alt);
+        }
+    SDL_SetWindowIcon(window, icon);
+    SDL_DestroySurface(icon);
+}
+
 Window create_window(const char* title, int w, int h, bool hidden, gfx::Backend pref) {
     auto attempt = [&](gfx::Backend b) -> Window {
         Window out;
@@ -214,6 +243,7 @@ Window create_window(const char* title, int w, int h, bool hidden, gfx::Backend 
                                 (hidden ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
         out.window = SDL_CreateWindow(title, w, h, flags);
         if (!out.window) return out;
+        set_window_icon(out.window);
         out.renderer = gfx::Renderer::create(out.window, b);
         if (!out.renderer) {
             SDL_DestroyWindow(out.window);
@@ -401,6 +431,9 @@ int main(int argc, char** argv) {
     // Single instance: forward arguments to the running app and exit.
     std::unique_ptr<app::SingleInstance> instance;
     if (!headless && !opt.demo) {
+#ifdef _WIN32
+        AllowSetForegroundWindow(ASFW_ANY);  // a running instance may bring its window forward for us
+#endif
         // Arguments from later launches (e.g. a magnet clicked in a browser) arrive here.
         instance = app::SingleInstance::acquire(opt.inputs, [](std::vector<std::string> args) {
             if (wants_quit(args)) {
@@ -410,6 +443,7 @@ int main(int argc, char** argv) {
                 return;
             }
             g_main.post([args = std::move(args)] {
+                if (g_tray) g_tray->show_window();  // also brings it back from the tray
                 if (g_app) g_app->open_inputs(args);
             });
         });
@@ -418,6 +452,10 @@ int main(int argc, char** argv) {
 
     SDL_SetHint(SDL_HINT_APP_NAME, "Monsoon");
     SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR, "1");
+    // SDL keeps the screen on (and unlocked) while it runs unless told otherwise; a torrent
+    // client open in the background must not stop the screensaver or the lock screen.
+    SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");  // closing may only hide it to the tray
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         return 1;
@@ -428,13 +466,38 @@ int main(int argc, char** argv) {
     if (content_scale <= 0) content_scale = 1;
     int win_w = headless ? opt.width : static_cast<int>(static_cast<float>(opt.width) * content_scale);
     int win_h = headless ? opt.height : static_cast<int>(static_cast<float>(opt.height) * content_scale);
+    SDL_Rect usable{};
+    if (!headless && SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable) && usable.w > 0 && usable.h > 0) {
+        // Fit the first window on screens that are small for their scale (e.g. 1080p at
+        // 200%), though never below the minimum size set below.
+        win_w = std::min(std::max(std::min(win_w, usable.w * 9 / 10), static_cast<int>(900 * content_scale)), usable.w);
+        win_h = std::min(std::max(std::min(win_h, usable.h * 9 / 10), static_cast<int>(600 * content_scale)), usable.h);
+    }
     Window win = create_window("Monsoon", win_w, win_h, headless, opt.backend);
     if (!win.renderer) {
         std::fprintf(stderr, "Monsoon couldn't start its renderer: %s\n", SDL_GetError());
         SDL_Quit();
         return 1;
     }
-    SDL_SetWindowMinimumSize(win.window, static_cast<int>(900 * (headless ? 1 : content_scale)), static_cast<int>(600 * (headless ? 1 : content_scale)));
+    // Runs when main returns, after the painter, UI and app below are destroyed: they free
+    // their textures through the renderer, so it must outlive them.
+    struct WindowTeardown {
+        Window& w;
+        ~WindowTeardown() {
+            w.renderer.reset();
+            SDL_DestroyWindow(w.window);
+            SDL_Quit();
+        }
+    } window_teardown{win};
+    {
+        // 900×600 logical, but never more than the screen (1080p at 200% is 960×540 logical).
+        int min_w = static_cast<int>(900 * (headless ? 1 : content_scale)), min_h = static_cast<int>(600 * (headless ? 1 : content_scale));
+        if (!headless && usable.w > 0 && usable.h > 0) {
+            min_w = std::min(min_w, usable.w);
+            min_h = std::min(min_h, usable.h);
+        }
+        SDL_SetWindowMinimumSize(win.window, min_w, min_h);
+    }
     if (headless) {
         gfx::IRect ps = win.renderer->pixel_size();
         if (ps.w != opt.width || ps.h != opt.height) {
@@ -460,8 +523,7 @@ int main(int argc, char** argv) {
         client = make_client(opt, err);
         if (!client) {
             std::fprintf(stderr, "Monsoon couldn't start its engine: %s\n", err.c_str());
-            SDL_Quit();
-            return 1;
+            return 1;  // window_teardown quits SDL
         }
     }
     // Agents (MCP) talk to the same engine the window shows.
@@ -529,6 +591,47 @@ int main(int argc, char** argv) {
             },
             cb, window, nullptr, false);
     };
+    application.on_choose_file = [window](std::pair<std::string, std::string> filter, std::function<void(std::string)> done) {
+        struct Pending {
+            std::pair<std::string, std::string> filter;
+            SDL_DialogFileFilter sdl;
+            std::function<void(std::string)> done;
+        };
+        auto* pd = new Pending{std::move(filter), {}, std::move(done)};
+        pd->sdl = {pd->filter.first.c_str(), pd->filter.second.c_str()};
+        SDL_ShowOpenFileDialog(
+            [](void* ud, const char* const* files, int) {
+                auto* pending = static_cast<Pending*>(ud);
+                std::string path = files && files[0] ? files[0] : "";
+                g_main.post([pending, path] {
+                    pending->done(path);
+                    delete pending;
+                });
+            },
+            pd, window, &pd->sdl, 1, nullptr, false);
+    };
+    application.on_save_file = [window](std::string default_name, std::pair<std::string, std::string> filter,
+                                        std::function<void(std::string)> done) {
+        struct Pending {
+            std::pair<std::string, std::string> filter;
+            SDL_DialogFileFilter sdl;
+            std::string location;
+            std::function<void(std::string)> done;
+        };
+        auto* pd = new Pending{std::move(filter), {}, std::move(default_name), std::move(done)};
+        pd->sdl = {pd->filter.first.c_str(), pd->filter.second.c_str()};
+        SDL_ShowSaveFileDialog(
+            [](void* ud, const char* const* files, int) {
+                auto* pending = static_cast<Pending*>(ud);
+                std::string path = files && files[0] ? files[0] : "";
+                g_main.post([pending, path] {
+                    pending->done(path);
+                    delete pending;
+                });
+            },
+            pd, window, &pd->sdl, 1, pd->location.c_str());
+    };
+    application.on_copy = [](const std::string& s) { SDL_SetClipboardText(s.c_str()); };
     application.on_register_handler = [&ui] {
         std::string msg;
         mn::Error e = app::register_file_associations(app::executable_path(), msg);
@@ -544,6 +647,10 @@ int main(int argc, char** argv) {
     else if (opt.tab == "trackers") application.set_tab(app::InspectorTab::trackers);
     else if (opt.tab == "files") application.set_tab(app::InspectorTab::files);
     if (opt.settings) application.open_settings(opt.settings_section);
+    if (opt.page == "feeds") application.open_page(app::Page::feeds, 0);
+    else if (opt.page == "rules") application.open_page(app::Page::feeds, 1);
+    else if (opt.page == "create") application.open_page(app::Page::create);
+    if (!opt.create.empty()) application.create_from(opt.create);
     if (opt.add) application.open_add_dialog("magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056&dn=Cosmos+Laundromat");
     if (headless && opt.engine) {
         // Test captures: apply the rate cap and add inputs directly.
@@ -563,10 +670,22 @@ int main(int argc, char** argv) {
         application.open_inputs(opt.inputs);
     }
 
+    // Tray icon, close-to-tray and desktop notifications.
+    std::unique_ptr<app::TrayController> tray;
+    if (!headless) {
+        app::TrayController::Hooks th;
+        th.post = [](std::function<void()> fn) { g_main.post(std::move(fn)); };
+        th.show_torrent = [&application](const engine::TorrentId& id) { application.show_torrent(id); };
+        tray = std::make_unique<app::TrayController>(window, *client, std::move(th));
+        g_tray = tray.get();
+    }
+
     if (!headless) {
         style_native_titlebar(window, application.dark(), application.dark() ? ui::Theme::make_dark().c.bg : ui::Theme::make_light().c.bg);
-        SDL_ShowWindow(window);
-        if (opt.minimized) SDL_MinimizeWindow(window);
+        if (!tray->start_hidden(opt.minimized)) {  // --minimized with close-to-tray starts in the tray
+            SDL_ShowWindow(window);
+            if (opt.minimized) SDL_MinimizeWindow(window);
+        }
     }
 
     SDL_Cursor* cursors[6] = {
@@ -585,10 +704,13 @@ int main(int argc, char** argv) {
     ui::Input input;
     bool last_dark = application.dark();
     int rc = 0;
+    app::SleepInhibitor awake;  // keeps the computer awake while torrents download
+    u64 last_awake_check = 0;
 
     while (running) {
-        // Sleep until something happens unless animating.
-        bool want_frame = dirty_frames > 0 || ui.needs_redraw() || headless;
+        // Sleep until something happens unless animating. Hidden in the tray: never draw.
+        bool hidden = tray && tray->window_hidden();
+        bool want_frame = !hidden && (dirty_frames > 0 || ui.needs_redraw() || headless);
         SDL_Event ev;
         bool have = want_frame ? SDL_PollEvent(&ev) : SDL_WaitEventTimeout(&ev, demo ? 1000 : 500);
         // Reset per-frame input.
@@ -607,7 +729,9 @@ int main(int argc, char** argv) {
         while (have) {
             switch (ev.type) {
                 case SDL_EVENT_QUIT: running = false; break;
-                case SDL_EVENT_WINDOW_CLOSE_REQUESTED: running = false; break;
+                case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                    if (!(tray && tray->close_to_tray())) running = false;
+                    break;
                 case SDL_EVENT_MOUSE_MOTION:
                     input.mouse = to_logical(ev.motion.x, ev.motion.y);
                     input.mouse_inside = true;
@@ -683,6 +807,18 @@ int main(int argc, char** argv) {
                 dirty_frames = std::max(dirty_frames, 1);
             }
         }
+        if (u64 now_ms = SDL_GetTicks(); now_ms - last_awake_check >= 2000) {
+            last_awake_check = now_ms;
+            bool downloading = false;
+            if (client && client->settings().keep_awake)
+                for (const auto& row : client->snapshot()->torrents)
+                    downloading |= row.activity == engine::Activity::downloading || row.activity == engine::Activity::metadata;
+            awake.set(downloading);
+        }
+        if (tray) {
+            tray->tick();  // notifications, tooltip, tray menu state
+            if (tray->window_hidden()) continue;
+        }
         if (!want_frame && dirty_frames <= 0 && !ui.needs_redraw()) continue;
 
         if (!win.renderer->begin_frame()) {
@@ -740,12 +876,11 @@ int main(int argc, char** argv) {
         }
     }
     g_app = nullptr;
+    g_tray = nullptr;
+    tray.reset();  // before the engine it reads from
     for (auto* c : cursors) SDL_DestroyCursor(c);
     agents.server.reset();
     agents.mcp.reset();
     client.reset();
-    win.renderer.reset();
-    SDL_DestroyWindow(window);
-    SDL_Quit();
-    return rc;
+    return rc;  // window_teardown destroys the renderer and window after the UI
 }

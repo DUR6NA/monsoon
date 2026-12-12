@@ -459,16 +459,40 @@ FieldResult Ui::text_field(u64 fid, const Rect& r, TextEdit& edit, std::string_v
 
     Rect inner = r.inset({icon != Icon::count_ ? 34.f : 12.f, 0, 12, 0});
     float scale = painter_.scale();
-    auto lay = painter_.layout(edit.text, st, 0, {HAlign::left, VAlign::center, font::Ellipsis::none});
+    // Secret fields lay out one dot (3 UTF-8 bytes) per code point; map offsets both ways.
+    auto cps_before = [&](size_t b) {
+        size_t n = 0;
+        for (size_t i = 0; i < b && i < edit.text.size(); ++i)
+            if ((static_cast<unsigned char>(edit.text[i]) & 0xC0) != 0x80) ++n;
+        return n;
+    };
+    auto to_shown = [&](size_t b) { return edit.secret ? cps_before(b) * 3 : b; };
+    auto from_shown = [&](size_t b) {
+        if (!edit.secret) return b;
+        size_t want = b / 3, n = 0, i = 0;
+        for (; i < edit.text.size(); ++i)
+            if ((static_cast<unsigned char>(edit.text[i]) & 0xC0) != 0x80 && n++ == want) break;
+        return i;
+    };
+    auto shown = [&] {
+        if (!edit.secret) return edit.text;
+        std::string m;
+        for (size_t i = 0, n = cps_before(edit.text.size()); i < n; ++i) m += "•";
+        return m;
+    };
+    auto lay = painter_.layout(shown(), st, 0, {HAlign::left, VAlign::center, font::Ellipsis::none});
     float text_h = painter_.line_height(st);
     float ty = r.y + (r.h - text_h) * 0.5f;
     auto byte_at = [&](float mx) {
         float lx = (mx - inner.x + fs.scroll_x) * scale;
-        return lay->hit_test(lx, text_h * 0.5f * scale);
+        return from_shown(lay->hit_test(lx, text_h * 0.5f * scale));
     };
     if (it.pressed) {
         fs.blink_start = time_;
-        if (it.double_clicked) edit.select_word_at(byte_at(in_.mouse.x));
+        if (it.double_clicked) {
+            if (edit.secret) edit.select_all();
+            else edit.select_word_at(byte_at(in_.mouse.x));
+        }
         else edit.set_caret(byte_at(in_.mouse.x), in_.shift);
     } else if (it.held) {
         edit.set_caret(byte_at(in_.mouse.x), true);
@@ -476,7 +500,7 @@ FieldResult Ui::text_field(u64 fid, const Rect& r, TextEdit& edit, std::string_v
 
     if (focused) {
         bool changed = false;
-        bool word = in_.ctrl || in_.alt;
+        bool word = (in_.ctrl || in_.alt) && !edit.secret;
         auto press = [&](Key k) { return key(k); };
         if (!in_.text.empty() && !in_.ctrl) {
             edit.insert(in_.text);
@@ -489,8 +513,8 @@ FieldResult Ui::text_field(u64 fid, const Rect& r, TextEdit& edit, std::string_v
         if (press(Key::home)) edit.home(in_.shift);
         if (press(Key::end)) edit.end(in_.shift);
         if (in_.ctrl && press(Key::a)) edit.select_all();
-        if (in_.ctrl && press(Key::c) && edit.has_selection() && set_clipboard) set_clipboard(edit.selected_text());
-        if (in_.ctrl && press(Key::x) && edit.has_selection()) {
+        if (in_.ctrl && press(Key::c) && edit.has_selection() && set_clipboard && !edit.secret) set_clipboard(edit.selected_text());
+        if (in_.ctrl && press(Key::x) && edit.has_selection() && !edit.secret) {
             if (set_clipboard) set_clipboard(edit.selected_text());
             edit.backspace(false);
             changed = true;
@@ -513,14 +537,14 @@ FieldResult Ui::text_field(u64 fid, const Rect& r, TextEdit& edit, std::string_v
         if (changed) {
             fs.blink_start = time_;
             if (result == FieldResult::none) result = FieldResult::changed;
-            lay = painter_.layout(edit.text, st, 0, {HAlign::left, VAlign::center, font::Ellipsis::none});
+            lay = painter_.layout(shown(), st, 0, {HAlign::left, VAlign::center, font::Ellipsis::none});
         }
         for (Key k : {Key::backspace, Key::del, Key::left, Key::right, Key::home, Key::end, Key::a, Key::c, Key::v, Key::x})
             consume_key(k);
     }
 
     // Keep the caret visible.
-    auto caret = lay->caret_rect(edit.caret);
+    auto caret = lay->caret_rect(to_shown(edit.caret));
     float caret_x = caret.x / scale;
     if (caret_x - fs.scroll_x > inner.w - 2) fs.scroll_x = caret_x - inner.w + 2;
     if (caret_x - fs.scroll_x < 0) fs.scroll_x = caret_x;
@@ -536,7 +560,7 @@ FieldResult Ui::text_field(u64 fid, const Rect& r, TextEdit& edit, std::string_v
     painter_.push_clip(inner.expand(1));
     float ox = inner.x - fs.scroll_x;
     if (focused && edit.has_selection()) {
-        for (auto sr : lay->selection_rects(edit.sel_begin(), edit.sel_end()))
+        for (auto sr : lay->selection_rects(to_shown(edit.sel_begin()), to_shown(edit.sel_end())))
             painter_.fill({ox + sr.x / scale, ty, sr.w / scale, text_h}, c().accent.with_alpha(0.32f), 2);
     }
     if (edit.text.empty() && in_.composition.empty()) {

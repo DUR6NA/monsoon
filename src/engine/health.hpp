@@ -158,6 +158,20 @@ struct SwarmFacts {
     int peers_banned = 0;
     u64 free_space = 0;                 // on the save volume (0 = unknown)
 
+    // BEP 52 piece layers (v2/hybrid torrents opened from a magnet link have
+    // to fetch them from peers before v2 pieces can be verified).
+    bool fetching_piece_layers = false;
+    int piece_layer_files_total = 0;
+    int piece_layer_files_done = 0;
+    u64 piece_layer_hashes_total = 0;
+    u64 piece_layer_hashes_done = 0;
+    int piece_layer_requests = 0;       // hash requests outstanding
+    int piece_layer_refusals = 0;       // rejected, timed out or invalid replies so far
+    int v2_peers = 0;                   // connected peers that can send hashes (v2 connections)
+    u32 pieces_awaiting_layers = 0;     // downloaded pieces waiting for their hashes
+    i64 seconds_fetching_piece_layers = 0;
+    i64 seconds_since_piece_layer_progress = 0;  // since the last verified answer (or the start)
+
     // Session-wide network facts.
     Reachability reachability = Reachability::unknown;
     bool listen_ok = true;
@@ -168,6 +182,7 @@ struct SwarmFacts {
     std::string port_mapping_error;
     bool network_down = false;
     bool vpn_binding_down = false;      // bound to an interface that went away
+    std::string proxy_error;            // the proxy keeps failing (empty when fine or unused)
     i64 session_uptime = 0;
 
     // Queue.

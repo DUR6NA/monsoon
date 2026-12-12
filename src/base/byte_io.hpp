@@ -79,17 +79,17 @@ public:
     void u16_(u16 v) {
         u8 b[2];
         store_be16(b, v);
-        out_.insert(out_.end(), b, b + 2);
+        small(b, 2);
     }
     void u32_(u32 v) {
         u8 b[4];
         store_be32(b, v);
-        out_.insert(out_.end(), b, b + 4);
+        small(b, 4);
     }
     void u64_(u64 v) {
         u8 b[8];
         store_be64(b, v);
-        out_.insert(out_.end(), b, b + 8);
+        small(b, 8);
     }
     void bytes(ByteSpan s) { out_.insert(out_.end(), s.begin(), s.end()); }
     void bytes(std::string_view s) { bytes(as_bytes(s)); }
@@ -97,6 +97,12 @@ public:
     size_t size() const { return out_.size(); }
 
 private:
+    // Byte by byte rather than vector::insert: after a few push_backs into an empty buffer,
+    // GCC 13 flags the reallocating insert with a bogus -Wstringop-overflow ("writing 2
+    // bytes into a region of size 0"). The values are at most 8 bytes.
+    void small(const u8* p, size_t n) {
+        for (size_t k = 0; k < n; ++k) out_.push_back(p[k]);
+    }
     Bytes& out_;
 };
 

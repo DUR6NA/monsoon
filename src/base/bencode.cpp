@@ -98,6 +98,7 @@ struct Decoder {
     }
 
     bool parse_uint(u64& out, char terminator) {
+        out = 0;  // defined on every path
         size_t start = pos;
         u64 v = 0;
         while (pos < size && base[pos] >= '0' && base[pos] <= '9') {

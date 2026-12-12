@@ -34,6 +34,7 @@ public:
     void queue_move(const engine::TorrentId&, int) override {}
     void set_file_priorities(const engine::TorrentId& id, std::vector<u8> priorities) override;
     void set_sequential(const engine::TorrentId&, bool) override {}
+    void stream_file(const engine::TorrentId&, int) override {}
     void set_limits(const engine::TorrentId&, i64, i64) override {}
     void move_storage(const engine::TorrentId&, std::string) override {}
     void add_trackers(const engine::TorrentId&, std::vector<std::string>) override {}

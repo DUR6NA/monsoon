@@ -288,6 +288,56 @@ TEST(http_streaming_body) {
     CHECK(r.error == Errc::too_large);
 }
 
+TEST(http_streaming_head_callback) {
+    EventLoop loop;
+    HttpServer srv(loop, route);
+    HttpClient c(loop);
+    // The head arrives first, on the loop thread, with status and headers.
+    std::string order;
+    auto req = get(srv.base() + "/cl");
+    req.on_stream_head = [&](int status, const std::vector<std::pair<std::string, std::string>>& headers) {
+        CHECK(loop.in_loop_thread());
+        CHECK_EQ(status, 200);
+        bool found = false;
+        for (const auto& [k, v] : headers) found |= iequals(k, "X-Test") && v == "yes";
+        CHECK(found);
+        order += "H";
+        return true;
+    };
+    req.on_body_chunk = [&](ByteSpan d) {
+        order += "[" + std::string(as_string_view(d)) + "]";
+        return true;
+    };
+    auto r = fetch(loop, c, req);
+    CHECK(!r.error);
+    CHECK_EQ(order, std::string("H[hello]"));
+
+    // Rejecting the head aborts before any chunk is delivered (big body too).
+    int chunks = 0;
+    auto big = get(srv.base() + "/big");
+    big.on_stream_head = [](int, const std::vector<std::pair<std::string, std::string>>&) { return false; };
+    big.on_body_chunk = [&](ByteSpan) {
+        ++chunks;
+        return true;
+    };
+    r = fetch(loop, c, big);
+    CHECK(r.error == Errc::aborted);
+    CHECK_EQ(chunks, 0);
+
+    // Non-2xx responses are not streamed, so the head callback is not called.
+    bool head_called = false;
+    auto nf = get(srv.base() + "/404");
+    nf.on_stream_head = [&](int, const std::vector<std::pair<std::string, std::string>>&) {
+        head_called = true;
+        return true;
+    };
+    nf.on_body_chunk = [](ByteSpan) { return true; };
+    r = fetch(loop, c, nf);
+    CHECK(r.error == Errc::http_error);
+    CHECK_EQ(r.status, 404);
+    CHECK(!head_called);
+}
+
 TEST(http_through_socks5_and_http_proxy) {
     EventLoop loop;
     HttpServer srv(loop, route);

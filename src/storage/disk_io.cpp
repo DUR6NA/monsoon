@@ -1250,6 +1250,27 @@ void DiskIo::async_hash_piece(StorageId id, u32 piece, HashHandler cb) {
     I.post_all(posts);
 }
 
+void DiskIo::async_block_hashes(StorageId id, u32 piece, HashHandler cb) {
+    Impl& I = *impl_;
+    auto st = I.find(id);
+    if (!st) return I.post_cb(cb, Error(Errc::invalid_argument, "unknown storage"), Hash20{}, std::vector<Hash32>{});
+    const FileLayout& L = *st->layout;
+    if (piece >= L.num_pieces() || !L.v2_aligned() || L.v2_file_of_piece(piece) < 0)
+        return I.post_cb(cb, Error(Errc::invalid_argument, "not a v2 data piece"), Hash20{}, std::vector<Hash32>{});
+    Job j;
+    j.type = JobType::hash;
+    j.run = [&I, st, piece, cb] {
+        thread_local Bytes buf;
+        Hash20 v1;
+        std::vector<Hash32> v2;
+        Error e = I.hash_from_disk(*st, piece, false, true, buf, v1, v2);
+        if (e) v2.clear();
+        I.post_cb(cb, e, Hash20{}, std::move(v2));
+    };
+    j.cancel = [&I, cb] { I.post_cb(cb, Error(Errc::aborted), Hash20{}, std::vector<Hash32>{}); };
+    I.submit(st, std::move(j));
+}
+
 void DiskIo::clear_piece(StorageId id, u32 piece) {
     Impl& I = *impl_;
     Impl::Posts posts;

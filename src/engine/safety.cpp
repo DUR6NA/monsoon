@@ -48,7 +48,7 @@ bool is_media_path(std::string_view path) { return is_video_path(path) || is_aud
 
 std::vector<SafetyNote> scan_files(const std::string& torrent_name, const std::vector<SafetyFile>& files) {
     std::vector<SafetyNote> notes;
-    u64 video_bytes = 0, exe_bytes = 0, total = 0;
+    u64 exe_bytes = 0, total = 0;
     int videos = 0, audios = 0, exes = 0, scripts = 0, links = 0;
     std::vector<std::string> double_ext, exe_names, script_names, link_names;
 
@@ -58,7 +58,6 @@ std::vector<SafetyNote> scan_files(const std::string& torrent_name, const std::v
         std::string n = name_of(f.path);
         if (is_video_path(f.path)) {
             ++videos;
-            video_bytes += f.size;
         } else if (is_audio_path(f.path)) {
             ++audios;
         }

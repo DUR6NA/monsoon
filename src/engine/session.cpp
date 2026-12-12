@@ -69,6 +69,7 @@ struct Session::Impl final : public tracker::TrackerIo, public tracker::PortMapI
     std::unique_ptr<net::TcpListener> listen4, listen6;
     std::unique_ptr<net::UdpSocket> udp4, udp6, lsd_sock, ssdp_sock;
     std::unique_ptr<net::HttpClient> http;
+    std::unique_ptr<net::HttpClient> web_http;  // web seeds: own workers, so downloads never delay announces
     std::unique_ptr<net::Resolver> resolver;
     std::unique_ptr<dht::Node> dht4, dht6;
     std::unique_ptr<tracker::UdpTrackerClient> udp_tracker;
@@ -175,6 +176,7 @@ Session::~Session() {
         std::condition_variable cv;
         bool done = false;
         loop_->post([&] {
+            shutting_down_ = true;
             for (auto& [id, t] : torrents_) save_resume(*t);
             save_session_state();
             for (auto& [id, t] : torrents_) t->set_active(false);
@@ -213,7 +215,9 @@ Session::~Session() {
                 impl_->udp6.reset();
                 impl_->lsd_sock.reset();
                 impl_->ssdp_sock.reset();
+                rss_.reset();
                 impl_->http.reset();
+                impl_->web_http.reset();
                 impl_->resolver.reset();
                 loop_->stop();
             });
@@ -236,8 +240,11 @@ void Session::start() {
             started_ = now();
             last_wall_ = unix_now();
             impl_->http = std::make_unique<net::HttpClient>(*loop_, 8);
+            impl_->web_http = std::make_unique<net::HttpClient>(*loop_, 16);
             impl_->resolver = std::make_unique<net::Resolver>(*loop_, 2);
             load_state();
+            apply_http_proxy();
+            start_rss();
             open_network();
             queue_dirty_ = true;
             manage_queue();
@@ -529,6 +536,12 @@ std::optional<Hash20> Session::find_hash_by_req2(const Hash20& req2) {
     for (auto& [id, t] : torrents_) {
         Hash20 h = t->handshake_hash();
         if (crypto::sha1({as_bytes("req2"), h.span()}) == req2) return h;
+        // Hybrid torrents: peers that know we speak v2 (an upgraded
+        // connection before) encrypt with the v2 hash.
+        if (t->info_hashes().has_v1() && t->info_hashes().has_v2()) {
+            Hash20 v2 = t->info_hashes().v2_truncated();
+            if (crypto::sha1({as_bytes("req2"), v2.span()}) == req2) return v2;
+        }
     }
     return std::nullopt;
 }
@@ -574,13 +587,78 @@ bool Session::connections_full() const {
 
 bool Session::can_connect() const { return !vpn_down_ && half_open_ < kMaxHalfOpen && !connections_full(); }
 
+std::optional<net::ProxyConfig> Session::proxy_config() const {
+    const ProxySettings& ps = settings_.proxy;
+    if (ps.type == ProxyType::none || ps.host.empty() || ps.port == 0) return std::nullopt;
+    net::ProxyConfig c;
+    c.type = ps.type == ProxyType::socks5 ? net::ProxyConfig::Type::socks5 : net::ProxyConfig::Type::http_connect;
+    c.host = ps.host;
+    c.port = ps.port;
+    c.user = ps.user;
+    c.password = ps.password;
+    c.proxy_peer_connections = ps.peers;
+    c.proxy_hostname_lookups = true;
+    return c;
+}
+
+bool Session::proxy_peers() const { return settings_.proxy.peers && proxy_config().has_value(); }
+
+void Session::apply_http_proxy() {
+    auto c = proxy_config();
+    std::optional<net::ProxyConfig> use = c && settings_.proxy.trackers ? c : std::nullopt;
+    if (impl_->http) impl_->http->set_proxy(use);
+    if (impl_->web_http) impl_->web_http->set_proxy(use);  // web seeds
+}
+
+void Session::start_rss() {
+    RssManager::Hooks h;
+    h.fetch = [this](const std::string& url, std::function<void(Error, std::string)> done) {
+        net::HttpRequest hr;
+        hr.url = url;
+        hr.timeout = std::chrono::seconds(30);
+        hr.max_body = 8u << 20;
+        hr.user_agent = http_user_agent();
+        impl_->http->request(std::move(hr), [done = std::move(done), alive = alive_](net::HttpResponse r) {
+            if (!*alive) return;
+            if (r.error) done(r.error, {});
+            else if (r.status != 200) done(Error(Errc::http_error, std::format("the server answered HTTP {}", r.status)), {});
+            else done({}, std::move(r.body));
+        });
+    };
+    h.add = [this](const RssRule* rule, const FeedItem& item, std::function<void(Error)> failed_later) -> Error {
+        AddRequest req;
+        req.source = item.link;
+        if (req.source.empty() || (!looks_like_magnet(req.source) && !istarts_with(req.source, "http")))
+            req.source = item.info_hash.size() == 40 ? "magnet:?xt=urn:btih:" + item.info_hash : std::string();
+        if (req.source.empty()) return Error(Errc::invalid_argument, "the item has no torrent link");
+        if (rule) {
+            req.save_path = rule->save_path;
+            req.category = rule->category;
+            req.paused = rule->add_paused;
+        }
+        req.unattended = rule != nullptr;
+        req.on_fetched = [failed_later = std::move(failed_later)](Error e) {
+            if (e && failed_later) failed_later(std::move(e));
+        };
+        Error e = add(req);
+        if (e && e.message().find("already in your list") != std::string::npos) return {};
+        return e;
+    };
+    h.notice = [this](Severity s, std::string text) { notice(s, std::move(text)); };
+    rss_ = std::make_unique<RssManager>(fs::join(opts_.state_dir, "rss.json"), std::move(h));
+    rss_->load();
+}
+
 bool Session::connect_peer(Torrent& t, const Endpoint& ep, PeerSource source, bool utp_hint, bool encrypt) {
     (void)utp_hint;  // like libtorrent, assume uTP until a peer proves otherwise
     if (!can_connect() || ip_blocked(ep.addr)) return false;
     if (ep.is_v6() && !impl_->listen6 && !impl_->udp6) return false;
     utp::Context* ctx = ep.is_v4() ? impl_->utp4.get() : impl_->utp6.get();
-    bool use_utp = ctx && settings_.enable_utp && !no_utp_.contains(ep);  // UDP is bound to the chosen interface too
-    if (!use_utp && !settings_.enable_tcp) return false;
+    // UDP is bound to the chosen interface too. A proxy only carries TCP, so
+    // proxied peers never use uTP (it would bypass the proxy).
+    bool proxied = proxy_peers();
+    bool use_utp = ctx && settings_.enable_utp && !proxied && !no_utp_.contains(ep);
+    if (!use_utp && !settings_.enable_tcp && !proxied) return false;
     ++half_open_;
     if (use_utp) connect_utp(t.id(), ep, source, encrypt);
     else connect_tcp(t.id(), ep, source, encrypt);
@@ -642,6 +720,7 @@ void Session::connect_tcp(const TorrentId& tid, const Endpoint& ep, PeerSource s
     net::TcpSocket* raw = sock.get();
     net::ConnectOptions co;
     if (!settings_.bind_interface.empty()) co.bind_interface = settings_.bind_interface;
+    if (proxy_peers()) co.proxy = proxy_config();
     auto shared = std::make_shared<std::unique_ptr<net::TcpSocket>>(std::move(sock));
     auto done = std::make_shared<bool>(false);
     u64 cid = ++next_connect_;
@@ -655,12 +734,20 @@ void Session::connect_tcp(const TorrentId& tid, const Endpoint& ep, PeerSource s
         if (Torrent* tt = find(tid)) tt->on_connect_failed(ep, FailReason::timeout);
         loop_->post([shared] {});  // release the socket after its callback fires
     });
-    raw->connect(ep, [this, shared, done, timer, tid, ep, source, encrypt, cid, alive = alive_](Error e) {
+    bool proxied = co.proxy.has_value();
+    raw->connect(ep, [this, shared, done, timer, tid, ep, source, encrypt, cid, proxied, alive = alive_](Error e) {
         if (!*alive || *done) return;
         *done = true;
         --half_open_;
         connecting_.erase(cid);
         loop_->cancel_timer(timer);
+        if (proxied) {  // tell "the proxy is broken" apart from "this peer is gone"
+            if (!e) proxy_fail_streak_ = 0;
+            else if (e.code == Errc::proxy_error) {
+                ++proxy_fail_streak_;
+                proxy_last_error_ = e.message();
+            }
+        }
         Torrent* tt = find(tid);
         if (e) {
             if (tt) tt->on_connect_failed(ep, fail_reason(e));
@@ -714,6 +801,8 @@ void Session::lsd_announce(const Hash20& h) {
 }
 
 tracker::TrackerIo& Session::tracker_io() { return *impl_; }
+
+net::HttpClient* Session::web_seed_http() { return impl_ ? impl_->web_http.get() : nullptr; }
 
 bool Session::dht_enabled() const { return impl_->dht4 != nullptr; }
 
@@ -777,7 +866,11 @@ void Session::tick() {
     if (impl_->udp_tracker) impl_->udp_tracker->tick(t);
     if (impl_->lsd) impl_->lsd->tick(t);
     if (impl_->portmap) impl_->portmap->tick(t);
-    for (auto& [id, tor] : torrents_) tor->tick(t);
+    downloading_peers_ = 0;
+    for (auto& [id, tor] : torrents_) {
+        tor->tick(t);
+        downloading_peers_ += tor->downloading_peers();
+    }
     // Incoming connections that never completed a handshake.
     pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](auto& p) {
                        p->tick(t);
@@ -788,6 +881,7 @@ void Session::tick() {
     if (tick_count_ % 5 == 0) check_network();
     if (tick_count_ % 30 == 0) check_schedule();
     if (tick_count_ % 10 == 0) scan_watch_folder();
+    if (rss_ && tick_count_ % 5 == 0) rss_->tick(unix_now());
     if (tick_count_ % 300 == 0) {
         for (auto& [id, tor] : torrents_)
             if (tor->dirty()) save_resume(*tor);
@@ -807,6 +901,7 @@ void Session::tick() {
 }
 
 void Session::manage_queue() {
+    if (shutting_down_) return;  // torrents were stopped for shutdown: keep them stopped
     if (!queue_dirty_ && tick_count_ % 5 != 0) return;
     queue_dirty_ = false;
     std::vector<Torrent*> ts;
@@ -897,6 +992,7 @@ void Session::scan_watch_folder() {
         if (auto data = fs::read_file(path)) {
             AddRequest req;
             req.torrent_bytes = std::move(*data);
+            req.unattended = true;
             Error err;
             auto info = TorrentInfo::parse_torrent(ByteSpan(req.torrent_bytes), err);
             if (info) add_on_loop(req, info, std::nullopt);
@@ -910,6 +1006,7 @@ void Session::fetch_tracker_list() {
     net::HttpRequest req;
     req.url = settings_.tracker_list_url;
     req.timeout = std::chrono::seconds(20);
+    req.user_agent = http_user_agent();
     impl_->http->request(std::move(req), [this, alive = alive_](net::HttpResponse r) {
         if (!*alive || r.error || r.status != 200) return;
         auto res = pool_->merge_list(r.body, unix_now());
@@ -956,6 +1053,7 @@ void Session::fill_session_facts(SwarmFacts& f) const {
     else f.reachability = Reachability::unknown;
     f.network_down = !online_;
     f.vpn_binding_down = vpn_down_;
+    if (proxy_peers()) f.proxy_error = proxy_error();
     if (disk_) {
         auto ds = disk_->stats();
         f.disk_bound = ds.disk_bound;
@@ -1024,6 +1122,7 @@ void Session::publish_snapshot() {
     net.vpn_ok = !vpn_down_;
     net.online = online_;
     net.proxy = settings_.proxy.type != ProxyType::none;
+    if (proxy_peers()) net.proxy_error = proxy_error();
     size_t conns = pending_.size();
     for (const auto& [id, tor] : torrents_) conns += tor->num_peers();
     net.connections = static_cast<int>(conns);
@@ -1039,6 +1138,7 @@ void Session::publish_snapshot() {
     snap->disk.free_space = f.free_space;
     snap->disk.sha_impl = crypto::detail::sha_impl().sha1_name;
     snap->notices.assign(notices_.begin(), notices_.end());
+    if (rss_) snap->rss = rss_->view();
     std::function<void()> listener;
     {
         std::lock_guard lk(snap_mu_);
@@ -1240,27 +1340,37 @@ Error Session::add(const AddRequest& req) {
             hr.url = src;
             hr.timeout = std::chrono::seconds(30);
             hr.max_body = kMaxTorrentFileSize;
+            hr.user_agent = http_user_agent();  // some sites refuse requests without one
             impl_->http->request(std::move(hr), [this, r, src, alive = alive_](net::HttpResponse resp) {
                 if (!*alive) return;
+                auto report = [&](Error e) {
+                    if (r.on_fetched) r.on_fetched(std::move(e));
+                };
                 if (resp.error || resp.status != 200) {
-                    notice(Severity::problem, "Couldn't download the torrent from " + src);
-                    return;
+                    std::string why = resp.error ? resp.error.message() : std::format("the server answered HTTP {}", resp.status);
+                    MN_WARN("session", "downloading {} failed: {}", src, why);
+                    notice(Severity::problem, std::format("Couldn't download the torrent from {}: {}", src, why));
+                    return report(Error(Errc::http_error, why));
                 }
                 // Some servers redirect to magnet links.
                 if (resp.final_url.rfind("magnet:", 0) == 0) {
                     AddRequest m = r;
                     m.source = resp.final_url;
-                    add(m);
-                    return;
+                    m.on_fetched = {};
+                    Error e = add(m);
+                    if (e && e.message().find("already in your list") != std::string::npos) e = {};
+                    return report(e);
                 }
                 Error err;
                 auto info = TorrentInfo::parse_torrent(as_bytes(resp.body), err);
                 if (!info) {
                     notice(Severity::problem, "The downloaded file isn't a torrent: " + err.message());
-                    return;
+                    return report(Error(Errc::protocol_error, "not a torrent file"));
                 }
-                add_on_loop(r, info, std::nullopt);
+                Error e = add_on_loop(r, info, std::nullopt);
+                if (e && e.detail == "duplicate") e = {};  // already in the list: fine
                 request_publish();
+                report(e);
             });
         });
         return {};
@@ -1300,6 +1410,17 @@ Error Session::add_on_loop(AddRequest req, std::shared_ptr<TorrentInfo> info, st
                                                                                                              : settings_.download_dir)
                                         : req.save_path;
     p.paused = req.paused || settings_.start_paused;
+    // Nobody looked at torrents that RSS rules or the watch folder add: hold
+    // them if the safety scan flags them (now, or once a magnet's metadata arrives).
+    if (req.unattended && settings_.safety_scan) {
+        std::string why;
+        if (info && unsafe_contents(*info, why)) {
+            p.paused = true;
+            notice(Severity::problem, std::format("Paused “{}” before downloading: {}", p.name, why), id);
+        } else if (!info) {
+            hold_if_unsafe_.insert(id);
+        }
+    }
     p.sequential = req.sequential;
     p.category = req.category;
     p.file_priorities = req.file_priorities;
@@ -1328,7 +1449,26 @@ Error Session::add_on_loop(AddRequest req, std::shared_ptr<TorrentInfo> info, st
     return {};
 }
 
+bool Session::unsafe_contents(const TorrentInfo& info, std::string& why) const {
+    std::vector<SafetyFile> files;
+    for (const auto& f : info.files())
+        if (!f.pad) files.push_back({f.path, f.size});
+    for (const auto& n : scan_files(info.name(), files))
+        if (n.severity == Severity::problem) {
+            why = n.title;
+            return true;
+        }
+    return false;
+}
+
 void Session::on_metadata_received(Torrent& t) {
+    if (hold_if_unsafe_.erase(t.id()) && t.info()) {
+        std::string why;
+        if (unsafe_contents(*t.info(), why)) {
+            t.pause();
+            notice(Severity::problem, std::format("Paused “{}”: {}", t.name(), why), t.id());
+        }
+    }
     if (t.info()) fs::write_file_atomic(fs::join(fs::join(opts_.state_dir, "torrents"), t.id().hex() + ".torrent"), t.info()->to_torrent_file());
     save_resume(t);
     queue_dirty_ = true;
@@ -1428,6 +1568,9 @@ void Session::set_file_priorities(const TorrentId& id, std::vector<u8> prioritie
 void Session::set_sequential(const TorrentId& id, bool on) {
     with_torrent(id, [on](Torrent& t) { t.set_sequential(on); });
 }
+void Session::stream_file(const TorrentId& id, int file_index) {
+    with_torrent(id, [file_index](Torrent& t) { t.stream_file(file_index); });
+}
 void Session::set_limits(const TorrentId& id, i64 down, i64 up) {
     with_torrent(id, [down, up](Torrent& t) { t.set_limits(down, up); });
 }
@@ -1525,6 +1668,18 @@ void Session::apply_settings_on_loop(const Settings& s) {
     } else {
         for (auto& [id, t] : torrents_) t->on_settings_changed();
     }
+    {
+        const ProxySettings &a = old.proxy, &b = s.proxy;
+        bool proxy_changed = a.type != b.type || a.host != b.host || a.port != b.port || a.user != b.user ||
+                             a.password != b.password || a.peers != b.peers || a.trackers != b.trackers;
+        if (proxy_changed) {
+            proxy_fail_streak_ = 0;
+            apply_http_proxy();
+            // Peers connected around the proxy (or through the old one) reconnect the new way.
+            if (a.type != b.type || a.host != b.host || a.port != b.port || a.peers != b.peers)
+                for (auto& [id, t] : torrents_) t->drop_peers("proxy settings changed");
+        }
+    }
     if (s.ip_filter && (!old.ip_filter || old.ip_filter_path != s.ip_filter_path)) {
         ip_filter_.clear();
         if (auto d = fs::read_file(s.ip_filter_path)) ip_filter_.load(as_string_view(*d));
@@ -1547,19 +1702,113 @@ std::string Session::export_torrent(const TorrentId& id) {
 }
 
 std::string Session::file_path(const TorrentId& id, int file_index) {
-    std::string out;
-    std::mutex m;
-    std::condition_variable cv;
-    bool done = false;
-    loop_->post([&] {
-        if (Torrent* t = find(id)) out = t->file_path(file_index);
-        std::lock_guard lk(m);
-        done = true;
-        cv.notify_all();
+    // Shared state: if the wait times out, the posted task still runs later.
+    struct Wait {
+        std::mutex m;
+        std::condition_variable cv;
+        bool done = false;
+        std::string out;
+    };
+    auto w = std::make_shared<Wait>();
+    loop_->post([this, w, id, file_index] {
+        std::string path;
+        if (Torrent* t = find(id)) path = t->file_path(file_index);
+        std::lock_guard lk(w->m);
+        w->out = std::move(path);
+        w->done = true;
+        w->cv.notify_all();
     });
-    std::unique_lock lk(m);
-    cv.wait_for(lk, std::chrono::seconds(2), [&] { return done; });
+    std::unique_lock lk(w->m);
+    w->cv.wait_for(lk, std::chrono::seconds(2), [&] { return w->done; });
+    std::string out = w->out;
+#ifdef _WIN32
+    for (char& c : out)
+        if (c == '/') c = '\\';
+#endif
     return out;
+}
+
+// --- RSS (calls from the UI / agent threads, run on the network thread) ---
+
+namespace {
+// Runs fn on the loop and waits briefly for its result (never call from the loop thread).
+template <class T, class F>
+T run_sync(net::EventLoop& loop, F fn, T fallback) {
+    struct Wait {
+        std::mutex m;
+        std::condition_variable cv;
+        bool done = false;
+        T out;
+    };
+    auto w = std::make_shared<Wait>();
+    w->out = std::move(fallback);
+    loop.post([w, fn]() mutable {
+        T r = fn();
+        std::lock_guard lk(w->m);
+        w->out = std::move(r);
+        w->done = true;
+        w->cv.notify_all();
+    });
+    std::unique_lock lk(w->m);
+    w->cv.wait_for(lk, std::chrono::seconds(3), [&] { return w->done; });
+    return w->out;
+}
+}  // namespace
+
+Error Session::rss_add_feed(const std::string& url) {
+    return run_sync(*loop_, [this, url] {
+        if (!rss_) return Error(Errc::aborted, "Monsoon is shutting down");
+        Error e = rss_->add_feed(url, unix_now());
+        request_publish();
+        return e;
+    }, Error(Errc::timed_out, "Monsoon is busy; try again"));
+}
+void Session::rss_remove_feed(const std::string& url) {
+    run_on_loop([this, url] {
+        if (rss_) rss_->remove_feed(url);
+        request_publish();
+    });
+}
+void Session::rss_refresh(const std::string& url) {
+    run_on_loop([this, url] {
+        if (rss_) rss_->refresh(url, unix_now());
+        request_publish();
+    });
+}
+void Session::rss_set_feed_enabled(const std::string& url, bool on) {
+    run_on_loop([this, url, on] {
+        if (rss_) rss_->set_feed_enabled(url, on);
+        request_publish();
+    });
+}
+Error Session::rss_set_rule(const RssRule& rule, const std::string& old_name) {
+    return run_sync(*loop_, [this, rule, old_name] {
+        if (!rss_) return Error(Errc::aborted, "Monsoon is shutting down");
+        Error e = rss_->set_rule(rule, old_name);
+        request_publish();
+        return e;
+    }, Error(Errc::timed_out, "Monsoon is busy; try again"));
+}
+void Session::rss_remove_rule(const std::string& name) {
+    run_on_loop([this, name] {
+        if (rss_) rss_->remove_rule(name);
+        request_publish();
+    });
+}
+Error Session::rss_download(const std::string& feed_url, const std::string& item_key) {
+    return run_sync(*loop_, [this, feed_url, item_key] {
+        if (!rss_) return Error(Errc::aborted, "Monsoon is shutting down");
+        Error e = rss_->download(feed_url, item_key);
+        request_publish();
+        return e;
+    }, Error(Errc::timed_out, "Monsoon is busy; try again"));
+}
+int Session::rss_download_matching(const std::string& rule_name) {
+    return run_sync(*loop_, [this, rule_name] {
+        int n = rss_ ? rss_->download_matching(rule_name) : 0;
+        request_publish();
+        return n;
+    }, 0);
 }
 
 std::unique_ptr<Client> make_session_client(const std::string& state_dir, const std::string& download_dir, std::string& error) {

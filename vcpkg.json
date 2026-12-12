@@ -11,8 +11,14 @@
         "vulkan",
         { "name": "x11", "platform": "linux" },
         { "name": "wayland", "platform": "linux" },
+        { "name": "wayland-libdecor", "platform": "linux" },
         { "name": "dbus", "platform": "linux" }
       ]
+    },
+    {
+      "name": "dbus",
+      "default-features": false,
+      "platform": "linux"
     }
   ]
 }

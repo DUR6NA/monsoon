@@ -45,6 +45,13 @@ void network_rules(const SwarmFacts& f, Builder& b) {
               "avoid leaking your real address. It resumes automatically when the VPN reconnects.",
               FixKind::open_network_settings, "Network settings");
     }
+    if (!f.proxy_error.empty()) {
+        b.add("proxy-failing", Severity::problem, Stage::connection, 980, "Your proxy isn't working",
+              std::format("Peer connections go through your proxy, and it keeps failing: {}. Check its address, port "
+                          "and sign-in, or turn the proxy off.",
+                          f.proxy_error),
+              FixKind::open_network_settings, "Proxy settings");
+    }
     if (f.network_down) {
         b.add("offline", Severity::problem, Stage::local, 990, "You're offline",
               "No network connection is available. Monsoon will reconnect automatically.");
@@ -111,7 +118,8 @@ void discovery_rules(const SwarmFacts& f, Builder& b) {
 
 void connection_rules(const SwarmFacts& f, Builder& b) {
     int failures = f.connect_timeouts + f.connect_refused + f.connect_other_failures + f.handshake_failures;
-    if (f.connect_attempts >= 10 && f.peers_connected < 4 && failures >= 0.8 * f.connect_attempts) {
+    // A failing proxy explains the failures on its own (see "proxy-failing").
+    if (f.proxy_error.empty() && f.connect_attempts >= 10 && f.peers_connected < 4 && failures >= 0.8 * f.connect_attempts) {
         b.add("connect-failures", Severity::warning, Stage::connection, 560, "Most peers can't be reached",
               std::format("{} of {} connection attempts failed ({} timed out, {} refused). Many peers are behind "
                           "firewalls; if you're reachable yourself, they can connect to you instead.",
@@ -257,6 +265,48 @@ void local_rules(const SwarmFacts& f, Builder& b) {
     }
 }
 
+// BEP 52: a v2 torrent opened from a magnet link gets its file list from
+// peers but not the per-piece hashes, which have to be requested separately.
+void piece_layer_rules(const SwarmFacts& f, Builder& b) {
+    if (!f.fetching_piece_layers) return;
+    const double frac = f.piece_layer_hashes_total
+                            ? static_cast<double>(f.piece_layer_hashes_done) / static_cast<double>(f.piece_layer_hashes_total)
+                            : 0.0;
+    const std::string files = std::format("{} of {} file{}", f.piece_layer_files_done, f.piece_layer_files_total,
+                                          f.piece_layer_files_total == 1 ? "" : "s");
+    const std::string waiting =
+        f.pieces_awaiting_layers == 0
+            ? std::string()
+            : std::format(" {} downloaded piece{} will be verified as soon as {} hashes arrive.", f.pieces_awaiting_layers,
+                          f.pieces_awaiting_layers == 1 ? "" : "s", f.pieces_awaiting_layers == 1 ? "its" : "their");
+    if (f.v2_peers == 0 && f.peers_connected > 0 && f.seconds_fetching_piece_layers > 30) {
+        b.add("piece-layers-no-v2-peers", Severity::warning, Stage::exchange, 560,
+              "Waiting for a peer that can send the file hashes",
+              std::format("This BitTorrent v2 torrent came from a magnet link, so the hashes Monsoon checks each piece "
+                          "against have to come from peers that support v2 ({} complete). None of the {} connected "
+                          "peer{} do yet.{}",
+                          files, f.peers_connected, f.peers_connected == 1 ? "" : "s", waiting),
+              FixKind::fetch_piece_layers, "Look for v2 peers");
+    } else if (f.v2_peers > 0 && f.piece_layer_refusals > 0 && f.seconds_since_piece_layer_progress > 60) {
+        b.add("piece-layers-refused", Severity::warning, Stage::exchange, 550, "Peers aren't sending the file hashes",
+              std::format("Monsoon still needs the piece hashes of this v2 torrent ({} complete, {}), but the {} v2 "
+                          "peer{} rejected, ignored or botched {} request{}. It keeps asking new peers.{}",
+                          files, pct(frac), f.v2_peers, f.v2_peers == 1 ? "" : "s", f.piece_layer_refusals,
+                          f.piece_layer_refusals == 1 ? "" : "s", waiting),
+              FixKind::fetch_piece_layers, "Ask again");
+    } else {
+        // Progress. It's the headline while it holds the download up.
+        const int impact = f.pieces_awaiting_layers > 0 || f.down_rate <= 0 ? 610 : 250;
+        b.add("fetching-piece-layers", Severity::info, Stage::exchange, impact,
+              std::format("Fetching file hashes — {}", pct(frac)),
+              std::format("Magnet links don't include the per-piece hashes of v2 torrents, so Monsoon asks peers for "
+                          "them and checks each answer against the torrent: {} complete, {} request{} out to {} v2 "
+                          "peer{}.{}",
+                          files, f.piece_layer_requests, f.piece_layer_requests == 1 ? "" : "s", f.v2_peers,
+                          f.v2_peers == 1 ? "" : "s", waiting));
+    }
+}
+
 }  // namespace
 
 std::string activity_label(Activity a) {
@@ -334,6 +384,7 @@ Health diagnose(const SwarmFacts& f) {
             exchange_rules(f, b);
             transfer_rules(f, b);
             local_rules(f, b);
+            piece_layer_rules(f, b);
             break;
         case Activity::seeding:
         case Activity::finished:

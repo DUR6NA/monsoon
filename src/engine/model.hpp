@@ -14,6 +14,8 @@
 
 namespace mn::engine {
 
+struct RssState;
+
 using TorrentId = Hash20;
 
 struct TorrentRow {
@@ -97,6 +99,8 @@ struct FileRow {
     float progress = 0;
     u8 priority = 4;              // 0 = skip, 1 low, 4 normal, 7 high
     bool media = false;
+    bool streaming = false;       // being fetched for playback (Client::stream_file)
+    float stream_buffer = 0;      // 0..1: how much of the start and end a player needs is here
 };
 
 enum class PieceState : u8 { missing = 0, unavailable, requested, partial, have };
@@ -154,6 +158,7 @@ struct NetworkStatus {
     bool vpn_ok = true;             // false when bound interface is down (kill switch engaged)
     bool online = true;
     bool proxy = false;
+    std::string proxy_error;        // set while the proxy keeps failing
     int connections = 0;
     int connections_limit = 0;
 };
@@ -189,6 +194,7 @@ struct SessionSnapshot {
     DiskStatus disk;
     std::vector<Finding> global_findings;          // session-wide issues (firewalled, offline, ...)
     std::vector<Notice> notices;                   // recent events, newest last
+    std::shared_ptr<const RssState> rss;           // feeds and rules (engine/rss_manager.hpp)
 };
 
 // Plain-language explanation of what a peer is doing, for the peers table.

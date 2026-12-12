@@ -1,4 +1,6 @@
 #include "app/platform.hpp"
+#include "app/notify.hpp"
+#include "gfx/png.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -899,17 +901,71 @@ bool is_default_magnet_handler(const std::string& exe_path) {
 #else
 
 namespace {
-int run_quiet(const std::string& cmd) {
-    std::string full = cmd + " >/dev/null 2>&1";
-    return std::system(full.c_str());
+// Runs a program from PATH with stdio on /dev/null and waits for it. No shell, so
+// arguments need no quoting. Returns its exit status, or -1 if it couldn't run.
+int run_program(std::vector<std::string> args) {
+    std::vector<char*> argv;
+    for (auto& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+    pid_t pid = 0;
+    int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0) return -1;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
-std::string shell_quote(const std::string& s) {
-    std::string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
+
+std::string absolute_path(const std::string& path) {
+    std::error_code ec;
+    auto p = std::filesystem::absolute(fs::to_path(path), ec);
+    return ec ? path : fs::to_utf8(p);
+}
+
+// file:// URI of an absolute path. Everything but unreserved characters and '/' is
+// percent-encoded: torrent file names often contain spaces, '#', '%' or ','.
+std::string file_uri(const std::string& path) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out = "file://";
+    for (unsigned char c : path) {
+        bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' ||
+                     c == '-' || c == '.' || c == '_' || c == '~';
+        if (plain) {
+            out += static_cast<char>(c);
+        } else {
+            out += '%';
+            out += kHex[c >> 4];
+            out += kHex[c & 15];
+        }
     }
-    return out + "'";
+    return out;
+}
+
+// One Exec= argument (Desktop Entry spec): '%' doubled, quoted when it holds reserved
+// characters, then backslashes escaped once more for the key file.
+std::string desktop_exec_arg(const std::string& arg) {
+    std::string a;
+    for (char c : arg) {
+        a += c;
+        if (c == '%') a += '%';
+    }
+    if (a.find_first_of(" \t\n\"'\\><~|&;$*?#()`") != std::string::npos) {
+        std::string q = "\"";
+        for (char c : a) {
+            if (c == '"' || c == '`' || c == '$' || c == '\\') q += '\\';
+            q += c;
+        }
+        a = q + "\"";
+    }
+    std::string out;
+    for (char c : a) out += c == '\\' ? std::string("\\\\") : std::string(1, c);
+    return out;
 }
 }  // namespace
 
@@ -925,17 +981,26 @@ Error register_file_associations(const std::string& exe_path, std::string& messa
         "Name=Monsoon\n"
         "GenericName=BitTorrent Client\n"
         "Comment=Download and share files over BitTorrent\n"
-        "Exec=" + exe_path + " %U\n"
+        "Exec=" + desktop_exec_arg(exe_path) + " %U\n"
         "Icon=monsoon\n"
         "Terminal=false\n"
         "Categories=Network;FileTransfer;P2P;\n"
         "MimeType=application/x-bittorrent;x-scheme-handler/magnet;\n"
         "StartupWMClass=monsoon\n";
     if (Error e = fs::write_file_atomic(apps + "/monsoon.desktop", desktop)) return e;
-    run_quiet("xdg-mime default monsoon.desktop x-scheme-handler/magnet");
-    run_quiet("xdg-mime default monsoon.desktop application/x-bittorrent");
-    run_quiet("update-desktop-database " + shell_quote(apps));
-    message = "Monsoon now opens magnet links and .torrent files.";
+    // Icon=monsoon: the mark in the hicolor theme at a few sizes.
+    for (int size : {48, 128, 256}) {
+        std::string dir = std::format("{}/icons/hicolor/{}x{}/apps", data_home, size, size);
+        fs::create_directories(dir);
+        Rgba img = render_mark(size, false);
+        fs::write_file_atomic(dir + "/monsoon.png", ByteSpan(gfx::encode_png(img.pixels.data(), img.width, img.height)));
+    }
+    run_program({"xdg-mime", "default", "monsoon.desktop", "x-scheme-handler/magnet"});
+    run_program({"xdg-mime", "default", "monsoon.desktop", "application/x-bittorrent"});
+    run_program({"update-desktop-database", apps});
+    message = is_default_magnet_handler(exe_path)
+                  ? "Monsoon now opens magnet links and .torrent files."
+                  : "Registered. If another app still opens magnet links, choose Monsoon in your system's default apps.";
     return {};
 }
 
@@ -961,15 +1026,18 @@ void reveal_in_file_manager(const std::string& path) {
     std::wstring args = L"/select,\"" + w + L"\"";
     ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
 #else
-    // Prefer the FileManager1 D-Bus interface (selects the item); fall back to opening the folder.
-    std::string uri = "file://" + path;
-    std::string cmd = "dbus-send --session --dest=org.freedesktop.FileManager1 --type=method_call "
-                      "/org/freedesktop/FileManager1 org.freedesktop.FileManager1.ShowItems array:string:" +
-                      shell_quote(uri) + " string:''";
-    if (run_quiet(cmd) != 0) {
-        std::string dir = fs::is_directory(path) ? path : fs::to_utf8(fs::to_path(path).parent_path());
-        SDL_OpenURL(("file://" + dir).c_str());
-    }
+    // The FileManager1 D-Bus interface opens the folder with the item selected (Nautilus,
+    // Dolphin, Nemo, Caja, Thunar...); without one, open the folder. --print-reply makes
+    // dbus-send wait for the answer, so a missing service is reported. On a worker thread:
+    // starting the file manager through D-Bus activation can take a few seconds.
+    std::thread([abs = absolute_path(path)] {
+        if (run_program({"dbus-send", "--session", "--print-reply", "--reply-timeout=10000",
+                         "--dest=org.freedesktop.FileManager1", "--type=method_call", "/org/freedesktop/FileManager1",
+                         "org.freedesktop.FileManager1.ShowItems", "array:string:" + file_uri(abs), "string:"}) == 0)
+            return;
+        std::string dir = fs::is_directory(abs) ? abs : fs::to_utf8(fs::to_path(abs).parent_path());
+        run_program({"xdg-open", file_uri(dir)});
+    }).detach();
 #endif
 }
 
@@ -977,7 +1045,7 @@ void open_with_default_app(const std::string& path) {
 #ifdef _WIN32
     ShellExecuteW(nullptr, L"open", utf8_to_wide(path).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 #else
-    SDL_OpenURL(("file://" + path).c_str());
+    SDL_OpenURL(file_uri(absolute_path(path)).c_str());
 #endif
 }
 
@@ -995,17 +1063,36 @@ void SleepInhibitor::set(bool active) {
     SetThreadExecutionState(active ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) : ES_CONTINUOUS);
 #else
     if (active) {
-        pid_t pid = fork();
-        if (pid == 0) {
-            // Holds a systemd/logind sleep inhibitor for as long as this child lives.
-            execlp("systemd-inhibit", "systemd-inhibit", "--what=sleep:idle", "--who=Monsoon",
-                   "--why=Downloading torrents", "--mode=block", "sleep", "infinity", static_cast<char*>(nullptr));
-            _exit(127);
+        // systemd-inhibit holds a logind inhibitor while its command runs. The command is
+        // `cat` reading a pipe that only we write to, so it ends, and the lock goes, when we
+        // close the pipe or exit for any reason (a crash can't leave the machine awake).
+        int fds[2];
+        if (pipe2(fds, O_CLOEXEC) != 0) return;
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, fds[0], 0);
+        posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+        posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+        std::vector<std::string> args = {"systemd-inhibit", "--what=sleep:idle", "--who=Monsoon",
+                                         "--why=Downloading torrents", "--mode=block", "cat"};
+        std::vector<char*> argv;
+        for (auto& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        pid_t pid = 0;
+        int rc = posix_spawnp(&pid, argv[0], &fa, nullptr, argv.data(), environ);
+        posix_spawn_file_actions_destroy(&fa);
+        close(fds[0]);
+        if (rc != 0) {
+            close(fds[1]);
+            return;
         }
-        child_pid_ = pid > 0 ? pid : -1;
+        child_pid_ = pid;
+        pipe_fd_ = fds[1];
     } else if (child_pid_ > 0) {
-        kill(child_pid_, SIGTERM);
-        waitpid(child_pid_, nullptr, 0);
+        close(pipe_fd_);  // EOF for cat: systemd-inhibit exits and releases the lock
+        pipe_fd_ = -1;
+        while (waitpid(child_pid_, nullptr, 0) < 0 && errno == EINTR) {
+        }
         child_pid_ = -1;
     }
 #endif
@@ -1041,10 +1128,26 @@ void set_instance_profile(const std::string& dir) {
     g_profile.clear();
     if (dir.empty()) return;
     std::string n = normalized_dir(dir);
-    if (n == normalized_dir(state_dir())) return;
+    if (n == normalized_dir(default_state_path())) return;
     u64 h = 1469598103934665603ull;  // FNV-1a
     for (unsigned char c : n) h = (h ^ c) * 1099511628211ull;
     g_profile = std::format("-{:012x}", h & 0xFFFFFFFFFFFFull);
+}
+
+// Where state_dir() lives, without creating it (SDL_GetPrefPath creates it).
+std::string default_state_path() {
+#ifdef _WIN32
+    wchar_t* appdata = nullptr;
+    std::string base;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appdata))) base = wide_to_utf8(appdata);
+    CoTaskMemFree(appdata);
+    return base.empty() ? std::string("./monsoon-data") : base + "\\Monsoon";
+#else
+    const char* xdg = std::getenv("XDG_DATA_HOME");
+    const char* home = std::getenv("HOME");
+    if (xdg && *xdg) return std::string(xdg) + "/Monsoon";
+    return home ? std::string(home) + "/.local/share/Monsoon" : std::string("./monsoon-data");
+#endif
 }
 
 std::string state_dir() {

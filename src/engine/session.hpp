@@ -24,6 +24,7 @@
 #include "engine/peer_list.hpp"
 #include "engine/ratelimit.hpp"
 #include "engine/stats.hpp"
+#include "net/proxy.hpp"
 
 namespace mn::net {
 class EventLoop;
@@ -83,6 +84,7 @@ public:
     void queue_move(const TorrentId& id, int delta) override;
     void set_file_priorities(const TorrentId& id, std::vector<u8> priorities) override;
     void set_sequential(const TorrentId& id, bool on) override;
+    void stream_file(const TorrentId& id, int file_index) override;
     void set_limits(const TorrentId& id, i64 down, i64 up) override;
     void move_storage(const TorrentId& id, std::string path) override;
     void add_trackers(const TorrentId& id, std::vector<std::string> urls) override;
@@ -93,6 +95,14 @@ public:
     void set_alt_speed(bool on) override;
     std::string export_torrent(const TorrentId& id) override;
     std::string file_path(const TorrentId& id, int file_index) override;
+    Error rss_add_feed(const std::string& url) override;
+    void rss_remove_feed(const std::string& url) override;
+    void rss_refresh(const std::string& url) override;
+    void rss_set_feed_enabled(const std::string& url, bool on) override;
+    Error rss_set_rule(const RssRule& rule, const std::string& old_name) override;
+    void rss_remove_rule(const std::string& name) override;
+    Error rss_download(const std::string& feed_url, const std::string& item_key) override;
+    int rss_download_matching(const std::string& rule_name) override;
 
     // --- Engine-internal (network thread only) ---
     TimePoint now() const;
@@ -106,12 +116,18 @@ public:
     RateLimiter& limiter_down() { return down_lim_; }
     RateLimiter& limiter_up() { return up_lim_; }
     RateLimiter::Id global_down() const { return global_down_; }
+    // Peers sending (or able to send) to us across all torrents, for sharing a download limit.
+    int downloading_peers() const { return downloading_peers_; }
+    int downloading_peers_ = 0;
     RateLimiter::Id global_up() const { return global_up_; }
     i64 effective_down_limit() const;
     i64 effective_up_limit() const;
     storage::DiskIo& disk() { return *disk_; }
     bool disk_throttled() const;
     tracker::TrackerIo& tracker_io();
+    // Web seed HTTP: own workers; proxied when settings.proxy.trackers (see apply_http_proxy).
+    // Null before start / after shutdown.
+    net::HttpClient* web_seed_http();
     tracker::TrackerPool* tracker_pool() { return pool_.get(); }
     std::shared_ptr<bool> alive_token() const { return alive_; }
     std::optional<IpAddress> external_ip() const;
@@ -155,6 +171,13 @@ private:
     void on_udp(const Endpoint& from, ByteSpan data, bool v6);
     void accept_next(net::TcpListener* l);
     void connect_tcp(const TorrentId& tid, const Endpoint& ep, PeerSource source, bool encrypt);
+    // The configured proxy (nullopt when off or incomplete) and whether peers use it.
+    std::optional<net::ProxyConfig> proxy_config() const;
+    int proxy_fail_streak_ = 0;     // proxied connects failing at the proxy, since the last success
+    std::string proxy_last_error_;
+    std::string proxy_error() const { return proxy_fail_streak_ >= 6 ? proxy_last_error_ : std::string(); }
+    bool proxy_peers() const;
+    void apply_http_proxy();
     void connect_utp(const TorrentId& tid, const Endpoint& ep, PeerSource source, bool encrypt);
     void on_utp_accept(std::shared_ptr<utp::Stream> s);
     void request_utp_flush();
@@ -208,6 +231,13 @@ private:
     bool vpn_down_ = false;
     bool online_ = true;
     IpFilter ip_filter_;
+    std::unique_ptr<RssManager> rss_;
+    bool shutting_down_ = false;  // network thread: set when shutdown begins
+    // For .torrent downloads, feeds and lists (anonymous mode: a generic one).
+    std::string http_user_agent() const { return settings_.anonymous_mode ? "Mozilla/5.0" : "Monsoon/0.1.0"; }
+    void start_rss();
+    std::set<TorrentId> hold_if_unsafe_;  // unattended magnets: safety-check once metadata arrives
+    bool unsafe_contents(const TorrentInfo& info, std::string& why) const;
     int encryption_mismatches_ = 0;
 
     // Torrents and connections

@@ -40,15 +40,28 @@ ARMv8 crypto instructions, write coalescing, and a GPU UI that idles at ~0% CPU.
 **AI agents can run it.** Monsoon is an [MCP](https://modelcontextprotocol.io)
 server. Assistants like Claude can list torrents, preview and add them (the
 safety scan stops them from adding flagged ones on their own), ask the Swarm
-Doctor why something is slow, apply its fixes, and pause, remove or set limits.
-See [Connecting an AI agent](#connecting-an-ai-agent).
+Doctor why something is slow, apply its fixes, pause, remove or set limits,
+follow RSS feeds and write download rules, and get a file ready to play while
+it downloads. See [Connecting an AI agent](#connecting-an-ai-agent).
 
-**Everything else you expect:** magnet links and v1/v2/hybrid torrents, DHT,
-PEX, LSD, UPnP/NAT-PMP/PCP, protocol encryption, web seeds, sequential
-download and streaming, file priorities, queueing, seeding goals, speed
-schedule, categories and tags, RSS auto-download with a smart episode filter,
-watch folders, torrent creation, IP filters, SOCKS5 proxy and VPN interface
-binding with a kill switch.
+**Feeds that download for you.** Follow RSS, Atom or Torznab feeds and write
+rules in plain words ("look for: show 1080p", "skip: cam"), with an episode
+filter that takes each episode once. The rule editor shows what it would match
+in your feeds right now. Torrents a rule adds on its own are paused if the
+safety scan flags them.
+
+**Play while downloading.** Press play on a video that's still downloading:
+Monsoon fetches the start and the end first (what players need to begin), then
+the rest in order, and opens your player as soon as it can play.
+
+**Everything else you expect:** magnet links and v1/v2/hybrid torrents (v2
+file hashes are fetched from and served to peers, BEP 52), DHT, PEX, LSD,
+UPnP/NAT-PMP/PCP, protocol encryption, uTP, web seeds (BEP 19), sequential
+download, file priorities, queueing, seeding goals, a speed schedule,
+categories, watch folders, a separate folder for unfinished downloads, torrent
+creation (v1, v2 or hybrid), IP block lists, SOCKS5 and HTTP proxies for peers,
+trackers and web seeds, VPN interface binding with a kill switch, a tray icon
+with notifications, and keeping the computer awake while downloading.
 
 ## Layout
 
@@ -112,7 +125,12 @@ equivalent):
 | `remove_torrent` | Optionally with `delete_files` (marked destructive) |
 | `set_file_priorities` | Skip / low / normal / high per file |
 | `set_speed_limits` | Global limits and slow mode |
-| `session_status` | Speeds, counts, reachability, port forwarding, DHT, disk, recent events |
+| `stream_file` | Play while downloading: start and end of a file first, then the rest in order |
+| `session_status` | Speeds, counts, reachability, port forwarding, proxy, DHT, disk, recent events |
+| `list_feeds` | RSS feeds with their newest items and rules (`refresh` checks every feed first) |
+| `add_feed`, `remove_feed` | Follow or unfollow a feed |
+| `set_rss_rule`, `remove_rss_rule` | Download rules: words to look for and skip, episodes, feeds, folder, category |
+| `run_rss_rule`, `download_feed_item` | Download what a rule matches now, or one item |
 
 Torrent ids are info-hashes; agents may also pass the first 6+ characters or the
 torrent's name.
@@ -125,3 +143,8 @@ Automation → AI agents.
 
 **Servers.** `monsoon --headless` runs the engine and the agent channel without
 a window; stop it with Ctrl+C, SIGTERM or `monsoon --quit`.
+
+**Profiles.** `--state DIR` runs a separate Monsoon with its own torrents,
+settings, single-instance lock and agent channel, alongside the normal one.
+Point agents at it with `monsoon mcp --state DIR`, and stop it with
+`monsoon --quit --state DIR`.

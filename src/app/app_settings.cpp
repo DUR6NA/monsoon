@@ -27,6 +27,16 @@ void App::draw_settings(Rect r) {
         up_limit_edit_.set_text(kbps_text(settings_edit_.up_limit));
         port_edit_.set_text(settings_edit_.listen_port ? std::to_string(settings_edit_.listen_port) : std::string());
         dir_edit_.set_text(settings_edit_.download_dir);
+        const auto& px = settings_edit_.proxy;
+        proxy_host_edit_.set_text(px.host);
+        proxy_port_edit_.set_text(px.port ? std::to_string(px.port) : std::string());
+        proxy_user_edit_.set_text(px.user);
+        proxy_pass_edit_.set_text(px.password);
+        proxy_pass_edit_.secret = true;
+        ipf_path_edit_.set_text(settings_edit_.ip_filter_path);
+        iface_edit_.set_text(settings_edit_.bind_interface);
+        incomplete_edit_.set_text(settings_edit_.incomplete_dir);
+        watch_edit_.set_text(settings_edit_.watch_folder);
         settings_loaded_ = true;
     }
     engine::Settings before = settings_edit_;
@@ -39,11 +49,11 @@ void App::draw_settings(Rect r) {
     in.cut_top(10);
 
     // Section list
-    static const char* sections[] = {"General", "Speed", "Connection", "Privacy", "Automation", "About"};
-    static const Icon icons[] = {Icon::folder, Icon::gauge, Icon::wifi, Icon::shield, Icon::sparkles, Icon::info};
+    static const char* sections[] = {"General", "Speed", "Connection", "Privacy", "Automation", "Interface", "About"};
+    static const Icon icons[] = {Icon::folder, Icon::gauge, Icon::wifi, Icon::shield, Icon::sparkles, Icon::grid, Icon::info};
     Rect nav = in.cut_left(200);
     in.cut_left(28);
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < static_cast<int>(std::size(sections)); ++i) {
         Rect row = nav.cut_top(38);
         nav.cut_top(2);
         bool sel = settings_section_ == i;
@@ -58,7 +68,13 @@ void App::draw_settings(Rect r) {
 
     Rect panel = in;
     card(panel);
-    Rect body = panel.inset({28, 24, 28, 24});
+    // The section scrolls when it's taller than the window.
+    Rect view = panel.inset({28, 24, 28, 24});
+    u64 scroll_id = ui_.id(std::format("set-scroll{}", settings_section_));
+    float scroll = ui_.scroll_begin(scroll_id, view, settings_content_h_);
+    p.push_clip(view.expand(4));
+    Rect body{view.x, view.y - scroll, view.w, 1e6f};
+    const float body_top = body.y;
 
     // One setting row: title + description on the left, control on the right.
     auto row = [&](std::string_view title, std::string_view desc, float control_w, const std::function<void(Rect)>& control) {
@@ -87,10 +103,34 @@ void App::draw_settings(Rect r) {
                         if (path.empty()) return;
                         settings_edit_.download_dir = path;
                         dir_edit_.set_text(path);
-                        client_.apply_settings(settings_edit_);
+                        apply_settings_edit();
                     });
             });
+            // A folder setting: text field + Browse, applied at once when browsed.
+            {
+                auto folder_row = [&](std::string_view id, std::string_view title, std::string_view desc, TextEdit& edit, std::string& value) {
+                    row(title, desc, 320, [&, id](Rect cr) {
+                        Rect b = cr.cut_right(88);
+                        cr.cut_right(8);
+                        if (ui_.text_field(ui_.id(id), cr, edit, "Choose a folder") != FieldResult::none) value = std::string(trim(edit.text));
+                        if (ui_.button(ui_.id(std::string(id) + "-b"), b, "Browse", ButtonKind::secondary) && on_choose_folder)
+                            on_choose_folder([this, &edit, &value](std::string path) {
+                                if (path.empty()) return;
+                                value = path;
+                                edit.set_text(path);
+                                apply_settings_edit();
+                            });
+                    });
+                };
+                toggle_row("set-incomplete", "Keep unfinished downloads separate", "Downloads stay in another folder until they're complete, then move to your download folder.", s.use_incomplete_dir);
+                if (s.use_incomplete_dir)
+                    folder_row("set-incomplete-dir", "Unfinished downloads", "Where torrents live while downloading.", incomplete_edit_, s.incomplete_dir);
+                toggle_row("set-watch", "Watch a folder", "Any .torrent file saved there is added automatically, then renamed to .added. The safety scan pauses risky ones.", s.watch_folder_enabled);
+                if (s.watch_folder_enabled)
+                    folder_row("set-watch-dir", "Watched folder", "Checked every few seconds.", watch_edit_, s.watch_folder);
+            }
             toggle_row("set-paused", "Add torrents paused", "New torrents wait for you to press Resume.", s.start_paused);
+            toggle_row("set-awake", "Keep the computer awake while downloading", "Your computer won't go to sleep while something is downloading. The screen can still turn off and lock.", s.keep_awake);
             toggle_row("set-prealloc", "Reserve disk space up front", "Allocates the full size when a download starts. Prevents running out of space halfway, but takes longer to start.", s.preallocate);
             toggle_row("set-safety", "Safety scan", "Warns about disguised programs, bundled installers and scripts before anything is downloaded.", s.safety_scan);
             toggle_row("set-confirm", "Ask before removing", "Confirm before a torrent is removed from the list.", s.confirm_delete);
@@ -128,16 +168,62 @@ void App::draw_settings(Rect r) {
                 if (ui_.select(ui_.id("set-enc"), cr, idx, {"Off", "Preferred", "Required"})) s.encryption = static_cast<engine::EncryptionPolicy>(idx);
             });
             break;
-        case 3:  // Privacy
+        case 3: {  // Privacy
             row("Bind to network interface", "Use only one network (for example your VPN). Leave empty to use all.", 220, [&](Rect cr) {
-                static TextEdit iface;
-                if (iface.text.empty() && !s.bind_interface.empty()) iface.set_text(s.bind_interface);
-                if (ui_.text_field(ui_.id("set-iface"), cr, iface, "All interfaces") != FieldResult::none) s.bind_interface = iface.text;
+                if (ui_.text_field(ui_.id("set-iface"), cr, iface_edit_, "All interfaces") != FieldResult::none) s.bind_interface = std::string(trim(iface_edit_.text));
             });
             toggle_row("set-kill", "Kill switch", "If the chosen interface disappears (VPN disconnects), stop all torrent traffic until it's back.", s.kill_switch);
             toggle_row("set-anon", "Anonymous mode", "Hides Monsoon's name and version from peers and trackers.", s.anonymous_mode);
-            toggle_row("set-ipf", "IP block list", "Refuse peers whose addresses are on a block list you provide.", s.ip_filter);
+            toggle_row("set-ipf", "IP block list", "Refuse peers whose addresses are on a block list you provide (eMule .dat, PeerGuardian .p2p or plain ranges).", s.ip_filter);
+            if (s.ip_filter)
+                row("Block list file", "Reloaded when you change it.", 320, [&](Rect cr) {
+                    Rect b = cr.cut_right(88);
+                    cr.cut_right(8);
+                    if (ui_.text_field(ui_.id("set-ipf-path"), cr, ipf_path_edit_, "Choose a file") != FieldResult::none)
+                        s.ip_filter_path = std::string(trim(ipf_path_edit_.text));
+                    if (ui_.button(ui_.id("set-ipf-b"), b, "Browse", ButtonKind::secondary) && on_choose_file)
+                        on_choose_file({"Block lists", "dat;p2p;txt"}, [this](std::string path) {
+                            if (path.empty()) return;
+                            settings_edit_.ip_filter_path = path;
+                            ipf_path_edit_.set_text(path);
+                            apply_settings_edit();
+                        });
+                });
+
+            // Proxy
+            body.cut_top(18);
+            p.text(body.cut_top(24), "Proxy", ty.body_medium, c.text_muted);
+            body.cut_top(4);
+            auto& px = s.proxy;
+            row("Proxy server", "Send torrent traffic through a SOCKS5 or HTTP proxy. SOCKS5 is the usual choice for VPN providers' proxies.", 200, [&](Rect cr) {
+                int idx = static_cast<int>(px.type);
+                if (ui_.select(ui_.id("set-proxy"), cr, idx, {"Off", "SOCKS5", "HTTP"})) px.type = static_cast<engine::ProxyType>(idx);
+            });
+            if (px.type != engine::ProxyType::none) {
+                row("Address", "Host name or IP address, and port.", 320, [&](Rect cr) {
+                    Rect port = cr.cut_right(90);
+                    cr.cut_right(8);
+                    if (ui_.text_field(ui_.id("set-px-host"), cr, proxy_host_edit_, "proxy.example.com") != FieldResult::none)
+                        px.host = std::string(trim(proxy_host_edit_.text));
+                    if (ui_.text_field(ui_.id("set-px-port"), port, proxy_port_edit_, "1080") != FieldResult::none) {
+                        auto v = parse_uint(proxy_port_edit_.text);
+                        px.port = v && *v > 0 && *v < 65536 ? static_cast<u16>(*v) : 0;
+                    }
+                });
+                row("Sign-in", "Only if your proxy asks for a user name and password.", 320, [&](Rect cr) {
+                    Rect pass = cr.cut_right(156);
+                    cr.cut_right(8);
+                    if (ui_.text_field(ui_.id("set-px-user"), cr, proxy_user_edit_, "User name") != FieldResult::none) px.user = proxy_user_edit_.text;
+                    if (ui_.text_field(ui_.id("set-px-pass"), pass, proxy_pass_edit_, "Password") != FieldResult::none) px.password = proxy_pass_edit_.text;
+                });
+                toggle_row("set-px-peers", "Use it for peers", "Peer connections go through the proxy. uTP can't, so these peers use TCP. DHT and incoming connections still use your own address.", px.peers);
+                toggle_row("set-px-trk", "Use it for trackers and web seeds", "Tracker announces, web seeds, RSS feeds and the tracker list are fetched through the proxy. UDP trackers can't use it.", px.trackers);
+                if (px.host.empty() || px.port == 0) {
+                    p.text(body.cut_top(28), "Enter the proxy's address and port to start using it.", ty.small, c.warning);
+                }
+            }
             break;
+        }
         case 4:  // Automation
             toggle_row("set-boost", "Swarm Boost", "When a public torrent has few peers, Monsoon adds proven public trackers, searches the DHT again and asks trackers for more seeds. Private torrents are never touched.", s.auto_trackers);
             toggle_row("set-lists", "Keep the tracker list fresh", "Downloads an up-to-date list of working public trackers once a day.", s.fetch_tracker_lists);
@@ -150,7 +236,11 @@ void App::draw_settings(Rect r) {
                 if (ui_.select(ui_.id("set-maxdl"), cr, idx, {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"})) s.max_active_downloads = idx + 1;
             });
             break;
-        case 5: {  // About
+        case 5:  // Interface
+            toggle_row("set-notify", "Notifications", "Tells you when a download finishes or stops with a problem, while Monsoon is in the background.", s.notifications);
+            toggle_row("set-tray", "Keep running in the tray when closed", "Closing the window keeps downloads and seeding going. Open Monsoon again from its tray icon, or quit from the icon's menu.", s.close_to_tray);
+            break;
+        case 6: {  // About
             p.text(body.cut_top(40), "Monsoon", TextStyle{28, FontWeight::regular, FontFamily::serif}, c.text);
             p.text(body.cut_top(22), "Version 0.1.0", ty.body, c.text_muted);
             body.cut_top(12);
@@ -166,20 +256,27 @@ void App::draw_settings(Rect r) {
         }
     }
 
-    bool changed = s.download_dir != before.download_dir || s.start_paused != before.start_paused ||
-                   s.preallocate != before.preallocate || s.safety_scan != before.safety_scan ||
-                   s.confirm_delete != before.confirm_delete || s.down_limit != before.down_limit ||
-                   s.up_limit != before.up_limit || s.smart_bandwidth != before.smart_bandwidth ||
-                   s.alt_schedule != before.alt_schedule || s.listen_port != before.listen_port ||
-                   s.port_mapping != before.port_mapping || s.enable_utp != before.enable_utp ||
-                   s.enable_dht != before.enable_dht || s.enable_pex != before.enable_pex ||
-                   s.enable_lsd != before.enable_lsd || s.encryption != before.encryption ||
-                   s.bind_interface != before.bind_interface || s.kill_switch != before.kill_switch ||
-                   s.anonymous_mode != before.anonymous_mode || s.ip_filter != before.ip_filter ||
-                   s.auto_trackers != before.auto_trackers || s.fetch_tracker_lists != before.fetch_tracker_lists ||
-                   s.smart_queue != before.smart_queue || s.auto_retry != before.auto_retry ||
-                   s.peer_turnover != before.peer_turnover || s.agent_access != before.agent_access || s.max_active_downloads != before.max_active_downloads;
-    if (changed) client_.apply_settings(s);
+    settings_content_h_ = body.y - body_top;
+    p.pop_clip();
+    ui_.scroll_end(scroll_id, view, settings_content_h_);
+
+    // Toggles apply at once; typing applies after a pause (or when the field
+    // loses focus), so a half-typed proxy address doesn't reconnect every peer.
+    if (settings_to_json(s).dump(-1) != settings_to_json(before).dump(-1)) {
+        settings_pending_ = true;
+        settings_changed_at_ = ui_.time();
+    }
+    if (settings_pending_ && (!ui_.wants_text_input() || ui_.time() - settings_changed_at_ > 0.8)) apply_settings_edit();
+}
+
+void App::apply_settings_edit() {
+    settings_pending_ = false;
+    // Fields this page doesn't edit may have changed elsewhere since it loaded
+    // (slow mode from the tray or the header, the tray's one-time hint): keep them.
+    engine::Settings live = client_.settings();
+    settings_edit_.alt_speed = live.alt_speed;
+    settings_edit_.tray_hint_shown = settings_edit_.tray_hint_shown || live.tray_hint_shown;
+    client_.apply_settings(settings_edit_);
 }
 
 }  // namespace mn::app

@@ -6,6 +6,7 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -51,9 +52,18 @@ public:
     void set_choked(bool choke);
     void update_interest();
     void fill_requests();
+    i64 download_share() const;
     void cancel_block(wire::BlockRef b);
     void send_pex(const wire::PexMessage& msg);
     void request_metadata_piece(u32 piece);
+    // BEP 52 hash transfer.
+    void send_hash_request(const wire::HashRequest& req);
+    void send_hashes(const wire::HashRequest& req, std::span<const Hash32> hashes);
+    void send_hash_reject(const wire::HashRequest& req);
+    // The handshake settled on the v2 info hash (v2-only torrent, or a hybrid
+    // connection upgraded per BEP 52): hash requests may be sent.
+    bool v2_connection() const;
+    size_t send_queue_bytes() const;
 
     // State for choking, diagnostics and the UI.
     u64 key() const { return key_; }

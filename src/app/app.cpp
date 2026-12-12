@@ -125,7 +125,10 @@ void App::frame() {
 
     Rect r = win;
     draw_sidebar(r.cut_left(ui_.m().sidebar_w));
+    if (page_ != Page::settings && settings_pending_) apply_settings_edit();  // left Settings mid-edit
     if (page_ == Page::settings) draw_settings(r);
+    else if (page_ == Page::feeds) draw_feeds(r);
+    else if (page_ == Page::create) draw_create(r);
     else draw_home(r);
 
     draw_add_dialog();
@@ -204,6 +207,11 @@ void App::draw_sidebar(Rect r) {
     in.cut_top(14);
     p.hline(in.x, in.right(), in.y, c.border);
     in.cut_top(14);
+    int feed_problems = 0;
+    if (snap_ && snap_->rss)
+        for (const auto& f : snap_->rss->feeds) feed_problems += f.enabled && !f.error.empty() ? 1 : 0;
+    nav("nav-feeds", Icon::rss, "Feeds", page_ == Page::feeds, feed_problems, true, [&] { page_ = Page::feeds; });
+    nav("nav-create", Icon::file_plus, "Create torrent", page_ == Page::create, 0, false, [&] { page_ = Page::create; });
     nav("nav-settings", Icon::sliders, "Settings", page_ == Page::settings, 0, false, [&] { page_ = Page::settings; });
 
     // Bottom: connection status in words.
@@ -211,11 +219,14 @@ void App::draw_sidebar(Rect r) {
     p.hline(bottom.x, bottom.right(), bottom.y - 14, c.border);
     if (snap_) {
         const auto& net = snap_->net;
-        bool ok = net.online && net.listen_ok && net.vpn_ok;
+        bool proxy_bad = !net.proxy_error.empty();
+        bool ok = net.online && net.listen_ok && net.vpn_ok && !proxy_bad;
         bool open = net.reachability == engine::Reachability::open;
         Color dot = !ok ? c.problem : open ? c.good : net.reachability == engine::Reachability::firewalled ? c.warning : c.text_faint;
-        std::string status = !net.online ? "Offline" : !net.vpn_ok ? "VPN down — paused" : !net.listen_ok ? "Port unavailable" : "Connected";
-        std::string detail = !ok ? "Resumes automatically"
+        std::string status = !net.online ? "Offline" : !net.vpn_ok ? "VPN down — paused" : !net.listen_ok ? "Port unavailable"
+                             : proxy_bad ? "Proxy isn't working" : net.proxy ? "Connected via proxy" : "Connected";
+        std::string detail = proxy_bad ? "Check Settings → Privacy"
+                             : !ok ? "Resumes automatically"
                              : open ? std::format("Reachable on port {}", net.listen_port)
                              : net.reachability == engine::Reachability::firewalled ? "Others can't reach you"
                                                                                        : "Checking reachability…";
@@ -586,7 +597,7 @@ void App::handle_shortcuts() {
         ui_.focus(ui_.id("search"));
     }
     if (in.ctrl && ui_.key_down_once(Key::comma)) page_ = Page::settings;
-    if (ui_.key_down_once(Key::escape) && page_ == Page::settings) page_ = Page::torrents;
+    if (ui_.key_down_once(Key::escape) && page_ != Page::torrents && !ui_.wants_text_input()) page_ = Page::torrents;
 }
 
 }  // namespace mn::app

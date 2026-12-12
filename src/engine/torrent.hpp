@@ -27,11 +27,16 @@
 namespace mn::tracker {
 class TrackerManager;
 }
+namespace mn::storage::merkle {
+class MerkleTree;
+}
 
 namespace mn::engine {
 
 class Session;
 class Peer;
+class WebSeed;
+struct HashTransferState;
 
 struct TorrentParams {
     InfoHashes hashes;
@@ -65,6 +70,7 @@ public:
     bool matches_handshake(const Hash20& h) const;
     bool has_metadata() const { return info_ != nullptr; }
     const std::shared_ptr<TorrentInfo>& info() const { return info_; }
+    const std::shared_ptr<storage::FileLayout>& layout() const { return layout_; }
     const std::string& name() const { return name_; }
     u32 num_pieces() const { return info_ ? info_->num_pieces() : 0; }
     u32 piece_size(u32 piece) const { return info_ ? info_->piece_size(piece) : 0; }
@@ -93,6 +99,7 @@ public:
     void remove(bool delete_files, std::function<void()> done);
     void set_file_priorities(std::vector<u8> prios);
     void set_sequential(bool on) { sequential_ = on; dirty_ = true; }
+    void stream_file(int file_index);
     void set_limits(i64 down, i64 up);
     void move_storage(const std::string& path);
     void add_trackers(const std::vector<std::string>& urls, bool auto_added);
@@ -119,6 +126,8 @@ public:
     void on_connect_failed(const Endpoint& ep, FailReason why);
     void add_peers(const std::vector<Endpoint>& eps, PeerSource src);
     void on_block(Peer& p, wire::BlockRef b, ByteSpan data, bool requested);
+    // Web seeds (web_seed.cpp): a block from the seed `who`; true if accepted.
+    bool on_web_seed_block(wire::PeerId who, wire::BlockRef b, ByteSpan data);
     void read_block(u32 piece, u32 begin, u32 len, std::function<void(Error, Bytes)> cb);
     void count_upload(u64 n);
     void on_extended_handshake(Peer& p, const wire::ExtendedHandshake& h);
@@ -127,7 +136,11 @@ public:
     void on_pex(Peer& p, const wire::PexMessage& m);
     void on_hash_message(Peer& p, const wire::Message& m);
     size_t num_peers() const;
+    // Peers unchoking us that we want data from (updated every second).
+    int downloading_peers() const { return downloading_peers_; }
+    i64 own_down_limit() const { return down_limit_; }
     void drop_utp_peers();  // the uTP context is going away (network change)
+    void drop_peers(std::string_view reason);  // e.g. proxy settings changed
 
     // Snapshot & persistence
     TorrentRow row(TimePoint now) const;
@@ -147,6 +160,7 @@ private:
     void start_check(bool full);
     void on_piece_complete(u32 piece);
     void on_hash_result(u32 piece, Error err, const Hash20& v1, const std::vector<Hash32>& v2);
+    void apply_hash_verdict(u32 piece, bool ok);  // passed: announce; failed: re-download, penalize senders
     void on_finished();
     void set_error(std::string msg, bool disk);
     void connect_more(TimePoint now);
@@ -154,8 +168,31 @@ private:
     void pex_round(TimePoint now);
     void metadata_round(TimePoint now);
     void sweep_peers();
+    void update_stream();  // recompute deadlines_ for the streamed file
+    u32 stream_head_pieces() const;
     Activity activity() const;
     void record_failure(FailReason why, TimePoint now);
+    bool store_block(wire::PeerId who, const Peer* from, wire::BlockRef b, ByteSpan data);
+    // Web seeds (defined in web_seed.cpp).
+    void start_web_seeds();
+    void stop_web_seeds();
+    void web_seeds_hash_failed(u32 piece, const std::vector<wire::PeerId>& who);
+    void web_seed_facts(SwarmFacts& f) const;
+    void web_seed_rows(TorrentDetail& d, TimePoint now) const;
+    // BEP 52 hash transfer (defined in torrent_hashes.cpp).
+    void start_hash_transfer();         // metadata known: plan piece-layer requests if layers are missing
+    void hash_round(TimePoint now);     // send, spread and time out piece-layer requests
+    void retry_hash_transfer();         // FixKind::fetch_piece_layers
+    const std::vector<Hash32>* known_piece_layer(size_t file_index) const;  // from the .torrent or fetched
+    bool defer_v2_verdict(u32 piece, size_t file_index, const std::vector<Hash32>& block_hashes);
+    void settle_deferred_pieces(size_t file_index);
+    void install_piece_layers();
+    void hash_transfer_on_check();
+    void hash_transfer_facts(SwarmFacts& f, TimePoint now) const;
+    void serve_hash_request(Peer& p, const wire::HashRequest& req);
+    void answer_block_hash_request(Peer& p, const wire::HashRequest& req, size_t file_index, u32 piece,
+                                   const std::vector<Hash32>& block_hashes);
+    const storage::merkle::MerkleTree* piece_layer_tree(size_t file_index);
     std::string announce_hash_hex() const;
 
     Session& session_;
@@ -171,6 +208,7 @@ private:
     bool has_storage_ = false;
     std::vector<u8> file_prios_;
     std::vector<wire::PieceRange> deadlines_;
+    int stream_file_ = -1;  // file being played while downloading
     bool sequential_ = false;
 
     std::unordered_map<u64, std::unique_ptr<Peer>> peers_;
@@ -178,6 +216,7 @@ private:
     PeerList peer_list_;
     std::unique_ptr<tracker::TrackerManager> trackers_;
     std::vector<std::string> web_seeds_;
+    std::vector<std::unique_ptr<WebSeed>> web_seed_conns_;  // while networking runs (after picker_: destroyed first)
 
     // State
     bool active_ = false;       // allowed to run by the queue
@@ -203,6 +242,7 @@ private:
     TimePoint last_boost_{}, last_reannounce_{}, last_dht_{}, next_dht_{}, started_at_{}, last_payload_{};
     TimePoint metadata_started_{};
     i64 down_limit_ = 0, up_limit_ = 0;
+    int downloading_peers_ = 0;
     RateLimiter::Id down_channel_ = 0, up_channel_ = 0;
     int max_connections_ = 0;
     int upload_slots_ = 8;
@@ -233,6 +273,9 @@ private:
     std::vector<MetaPiece> meta_;
     u64 meta_size_ = 0;
     std::string meta_name_;
+
+    // BEP 52 hash transfer (torrent_hashes.hpp); null until needed.
+    std::unique_ptr<HashTransferState> v2_;
 };
 
 }  // namespace mn::engine

@@ -34,6 +34,7 @@ struct PeerEntry {
     bool prefers_encryption = false;
     bool banned = false;
     bool connected = false;
+    bool connecting = false;      // an attempt is in flight (see eligible())
     bool ever_connected = false;
     int failcount = 0;
     int hashfails = 0;

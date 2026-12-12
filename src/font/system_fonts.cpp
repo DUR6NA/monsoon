@@ -82,13 +82,25 @@ std::vector<std::string> SystemFontIndex::default_directories() {
     std::string local = env_utf8(L"LOCALAPPDATA");
     if (!local.empty()) dirs.push_back(fs::join(local, "Microsoft\\Windows\\Fonts"));
 #elif defined(__linux__)
-    dirs.push_back("/usr/share/fonts");
-    dirs.push_back("/usr/local/share/fonts");
+    // fontconfig's default <dir>s: the per-user ones, then <XDG_DATA_DIRS>/fonts, which
+    // also covers distributions that keep fonts outside /usr (NixOS, Flatpak exports).
     std::string home = env_utf8("HOME");
     std::string xdg = env_utf8("XDG_DATA_HOME");
     if (!xdg.empty()) dirs.push_back(xdg + "/fonts");
     else if (!home.empty()) dirs.push_back(home + "/.local/share/fonts");
     if (!home.empty()) dirs.push_back(home + "/.fonts");
+    std::string data_dirs = env_utf8("XDG_DATA_DIRS");
+    if (data_dirs.empty()) data_dirs = "/usr/local/share:/usr/share";
+    for (std::string_view d : split(data_dirs, ':')) {
+        while (d.size() > 1 && d.back() == '/') d.remove_suffix(1);
+        if (!d.empty() && d.front() == '/') dirs.push_back(std::string(d) + "/fonts");
+    }
+    for (const char* d : {"/usr/share/fonts", "/usr/local/share/fonts"}) dirs.emplace_back(d);
+    // Keep the first of duplicate entries.
+    std::vector<std::string> unique;
+    for (std::string& d : dirs)
+        if (std::find(unique.begin(), unique.end(), d) == unique.end()) unique.push_back(std::move(d));
+    dirs = std::move(unique);
 #endif
     return dirs;
 }
