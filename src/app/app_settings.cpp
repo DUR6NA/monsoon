@@ -142,7 +142,7 @@ void App::draw_settings(Rect r) {
             toggle_row("set-boost", "Swarm Boost", "When a public torrent has few peers, Monsoon adds proven public trackers, searches the DHT again and asks trackers for more seeds. Private torrents are never touched.", s.auto_trackers);
             toggle_row("set-lists", "Keep the tracker list fresh", "Downloads an up-to-date list of working public trackers once a day.", s.fetch_tracker_lists);
             toggle_row("set-smartq", "Smart queue", "Stalled torrents keep searching without taking a download slot, so one dead torrent never blocks the rest.", s.smart_queue);
-            toggle_row("set-retry", "Retry after errors", "Automatically retries torrents stopped by temporary problems, like a disconnected drive.", s.auto_retry);
+            toggle_row("set-retry", "Auto resume", "Torrents pick up where they left off: when Monsoon starts, when the network or VPN comes back, after your computer wakes, and after temporary problems like a disconnected drive.", s.auto_retry);
             toggle_row("set-turnover", "Replace idle peers", "Swaps peers that stopped sending for fresh ones when downloads slow down.", s.peer_turnover);
             row("Active downloads", "How many torrents download at the same time.", 160, [&](Rect cr) {
                 int idx = std::clamp(s.max_active_downloads, 1, 10) - 1;

@@ -81,7 +81,8 @@ struct Settings {
     bool fetch_tracker_lists = true;    // refresh the public tracker list daily
     std::string tracker_list_url = "https://newtrackon.com/api/stable";
     bool smart_queue = true;            // rotate stalled torrents out of active slots
-    bool auto_retry = true;             // retry torrents stopped by transient errors
+    bool auto_retry = true;             // "Auto resume": resume on launch, after network/VPN/sleep recovery,
+                                        // and retry transient errors with backoff
     bool peer_turnover = true;          // replace idle peers with fresh ones when slow
     bool watch_folder_enabled = false;
     std::string watch_folder;

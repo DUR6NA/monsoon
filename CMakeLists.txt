@@ -5,7 +5,7 @@ cmake_minimum_required(VERSION 3.25)
 # (target monsoon_<name>, alias mn::<name>). Developers can build a subset in
 # isolation:  -DMONSOON_MODULES="base;crypto;dht"
 # ---------------------------------------------------------------------------
-set(MONSOON_ALL_MODULES base crypto net utp dht tracker storage wire engine font gfx ui app)
+set(MONSOON_ALL_MODULES base crypto net utp dht tracker storage wire engine font gfx ui app cli)
 set(MONSOON_MODULES "${MONSOON_ALL_MODULES}" CACHE STRING "Modules to build")
 
 # Only the graphical modules need SDL3, which comes from vcpkg.

@@ -1,16 +1,14 @@
-// Creates the real engine client. (The engine session is being integrated;
-// until then only demo mode is available.)
+// Creates the real engine client for the app.
 #include <memory>
 #include <string>
 
-#include "engine/client.hpp"
+#include "app/platform.hpp"
+#include "engine/session.hpp"
 
 namespace mn::app {
 
 std::unique_ptr<engine::Client> make_engine_client(const std::string& state_dir, std::string& error) {
-    (void)state_dir;
-    error = "this build has no engine yet; run with --demo";
-    return nullptr;
+    return engine::make_session_client(state_dir, default_download_dir(), error);
 }
 
 }  // namespace mn::app
