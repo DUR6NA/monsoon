@@ -880,7 +880,8 @@ Error register_file_associations(const std::string& exe_path, std::string& messa
     set_reg(HKEY_CURRENT_USER, cap + L"\\FileAssociations", L".torrent", L"Monsoon.Torrent");
     set_reg(HKEY_CURRENT_USER, cap + L"\\URLAssociations", L"magnet", L"magnet");
     set_reg(HKEY_CURRENT_USER, L"Software\\RegisteredApplications", L"Monsoon", cap);
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    // Don't wait on Explorer: a hung window can block this broadcast for minutes (UI thread).
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSHNOWAIT, nullptr, nullptr);
     if (!ok) return Error(Errc::permission_denied, "could not write to the registry");
     message = is_default_magnet_handler(exe_path)
                   ? "Monsoon now opens magnet links and .torrent files."

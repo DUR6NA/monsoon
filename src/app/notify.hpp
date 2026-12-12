@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "app/mark.hpp"
 #include "engine/model.hpp"
 
 namespace mn::app {
@@ -55,16 +56,6 @@ struct Notification {
 // One notification per event; a burst of the same kind becomes one summary.
 std::vector<Notification> describe(const std::vector<TorrentEvent>& events);
 
-// RGBA8 image, straight alpha, rows top to bottom.
-struct Rgba {
-    int width = 0, height = 0;
-    std::vector<u8> pixels;
-};
-
-// Monsoon's mark as in the sidebar: an ink tile with the rain cloud, drawn
-// at exactly `size` pixels. `dark` gives the dark-appearance variant (light
-// tile, dark cloud). Used for the tray icon and notification images.
-Rgba render_mark(int size, bool dark);
 
 class DesktopNotifier {
 public:

@@ -22,3 +22,21 @@ if(WIN32)
   target_link_libraries(monsoon PRIVATE dwmapi shell32 advapi32)
 endif()
 set_target_properties(monsoon PROPERTIES OUTPUT_NAME monsoon RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin")
+
+# The mark as a multi-size .ico (assets/monsoon.ico, committed so cross builds
+# don't need to run a tool). Regenerate after changing the mark:
+#   cmake --build <dir> --target monsoon-icon && <dir>/bin/monsoon-icon assets/monsoon.ico
+add_executable(monsoon-icon EXCLUDE_FROM_ALL "${PROJECT_SOURCE_DIR}/src/setup/make_icon.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/mark.cpp")
+target_include_directories(monsoon-icon PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(monsoon-icon PRIVATE mn::ui mn::gfx mn::base)
+set_target_properties(monsoon-icon PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/bin")
+
+if(WIN32)
+  # Icon and version info for monsoon.exe, then the installer that embeds it.
+  set(MONSOON_ICO "${PROJECT_SOURCE_DIR}/assets/monsoon.ico")
+  configure_file(monsoon.rc.in "${CMAKE_CURRENT_BINARY_DIR}/generated/monsoon.rc" @ONLY)
+  if(EXISTS "${MONSOON_ICO}")
+    target_sources(monsoon PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated/monsoon.rc")
+  endif()
+  add_subdirectory("${PROJECT_SOURCE_DIR}/src/setup" "${CMAKE_CURRENT_BINARY_DIR}/setup")
+endif()

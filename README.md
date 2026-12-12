@@ -88,6 +88,23 @@ ctest --preset linux-x64-release
 
 The result is a single self-contained executable (`monsoon` / `monsoon.exe`).
 
+### Windows installer
+
+The Windows build also produces `Monsoon-Setup-<version>-<arch>.exe` (target
+`monsoon-setup`, sources in `src/setup`). It embeds `monsoon.exe` and installs
+with one click, per user and without admin rights:
+
+* to `%LOCALAPPDATA%\Programs\Monsoon`, with Start menu and desktop shortcuts and
+  an entry in Settings › Apps › Installed apps (which runs its uninstaller);
+* updating in place: a running Monsoon is asked to quit first;
+* without taking over magnet links or `.torrent` files (Settings › General ›
+  "Make default" does that);
+* `/S` installs silently; `uninstall.exe --uninstall /S` removes it silently.
+  Uninstalling keeps your torrents, settings and downloaded files.
+
+The app icon is `assets/monsoon.ico`, generated from the mark by the
+`monsoon-icon` target.
+
 ## Connecting an AI agent
 
 Point any MCP client at `monsoon mcp`. It speaks MCP over stdio and forwards
