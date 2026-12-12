@@ -19,9 +19,10 @@ void App::draw_sheet(Rect area, const TorrentRow& t) {
     const auto& ty = ui_.type();
     const engine::TorrentDetail* d = (snap_ && snap_->focus && snap_->focus->id == t.id) ? &*snap_->focus : nullptr;
 
-    float w = std::clamp(area.w * 0.46f, 440.f, 600.f);
-    float slide = ui_.anim().animate_from(ui_.id("sheet-slide") ^ std::hash<std::string>()(t.id.hex()), 1.f, 0.f, 20.f);
-    Rect sheet{area.right() - w + slide * w, area.y, w, area.h};
+    // The column animates open (its width); content is laid out at full width
+    // and clipped, so text doesn't reflow while it slides.
+    Rect sheet{area.x, area.y, std::max(area.w, 440.f), area.h};
+    p.push_clip(area);
     ui_.block_input(sheet);
     p.push_opacity(1.f);
     p.fill(sheet, c.surface2);
@@ -34,6 +35,7 @@ void App::draw_sheet(Rect area, const TorrentRow& t) {
     if (ui_.icon_button(ui_.id("sheet-close"), close, Icon::x, "Close (Esc)")) {
         select(std::nullopt);
         p.pop_opacity();
+        p.pop_clip();
         return;
     }
     Rect more = bar.cut_right(34);
@@ -100,26 +102,33 @@ void App::draw_sheet(Rect area, const TorrentRow& t) {
         case InspectorTab::files: draw_files(body, t, d); break;
     }
     p.pop_opacity();
+    p.pop_clip();
 }
 
 void App::draw_overview(Rect r, const TorrentRow& t, const engine::TorrentDetail* d) {
     auto& p = ui_.p();
     const auto& c = ui_.c();
     const auto& ty = ui_.type();
-    float content_h = 560;
+    float content_h = 640;
     u64 sid = ui_.id("ov-scroll");
     float off = ui_.scroll_begin(sid, r, content_h);
     Rect in{r.x + 36, r.y + 24 - off, r.w - 72, content_h};
 
-    // Figures
-    Rect figs = in.cut_top(50);
-    float fw = figs.w / 4.f;
+    // Figures: four across, or 2×2 in a narrow column.
     bool dl = t.activity == Activity::downloading;
-    figure({figs.x, figs.y, fw, 50}, dl ? "download speed" : "upload speed", format_rate(dl ? t.down_rate : t.up_rate));
-    figure({figs.x + fw, figs.y, fw, 50}, "downloaded", format_bytes(t.downloaded_total));
-    figure({figs.x + fw * 2, figs.y, fw, 50}, "uploaded", format_bytes(t.uploaded_total));
-    figure({figs.x + fw * 3, figs.y, fw, 50}, dl ? "time left" : "ratio", dl ? (t.eta >= 0 ? format_duration(t.eta) : std::string("—")) : format_ratio(t.ratio));
-    in.cut_top(26);
+    std::pair<std::string, std::string> figs4[] = {
+        {dl ? "download speed" : "upload speed", format_rate(dl ? t.down_rate : t.up_rate)},
+        {"downloaded", format_bytes(t.downloaded_total)},
+        {"uploaded", format_bytes(t.uploaded_total)},
+        {dl ? "time left" : "ratio", dl ? (t.eta >= 0 ? format_duration(t.eta) : std::string("—")) : format_ratio(t.ratio)}};
+    int cols = in.w >= 480 ? 4 : 2;
+    float fw = in.w / static_cast<float>(cols);
+    int rows = 4 / cols;
+    Rect figs = in.cut_top(56.f * static_cast<float>(rows));
+    for (int i = 0; i < 4; ++i)
+        figure({figs.x + fw * static_cast<float>(i % cols), figs.y + 56.f * static_cast<float>(i / cols), fw - 12, 50},
+               figs4[i].first, figs4[i].second);
+    in.cut_top(20);
 
     // Speed, last five minutes.
     Rect ch = in.cut_top(120);

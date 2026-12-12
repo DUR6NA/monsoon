@@ -24,6 +24,7 @@
 #include "base/log.hpp"
 #include "base/strings.hpp"
 #include "engine/client.hpp"
+#include "engine/session.hpp"
 #include "font/text.hpp"
 #include "gfx/renderer.hpp"
 #include "ui/painter.hpp"
@@ -57,6 +58,12 @@ struct Options {
     int frames = 45;  // lets enter animations settle before a screenshot
     gfx::Backend backend = gfx::Backend::automatic;
     std::vector<std::string> inputs;
+    // Screenshots with the real engine (testing): --engine --state DIR --download-dir DIR --limit KBps --wait SECONDS
+    bool engine = false;
+    std::string state;
+    std::string download_dir;
+    i64 limit_kbps = 0;
+    double wait = 0;
 };
 
 Options parse_args(int argc, char** argv) {
@@ -81,6 +88,11 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--settings") o.settings = true;
         else if (a == "--add") o.add = true;
         else if (a == "--frames") o.frames = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--engine") o.engine = true;
+        else if (a == "--state") o.state = next();
+        else if (a == "--download-dir") o.download_dir = next();
+        else if (a == "--limit") o.limit_kbps = std::atoll(next().c_str());
+        else if (a == "--wait") o.wait = std::atof(next().c_str());
         else if (a == "--backend") {
             std::string b = next();
             o.backend = b == "gl" ? gfx::Backend::opengl : b == "gpu" ? gfx::Backend::sdl_gpu : gfx::Backend::automatic;
@@ -198,7 +210,7 @@ Window create_window(const char* title, int w, int h, bool hidden, gfx::Backend 
 int main(int argc, char** argv) {
     Options opt = parse_args(argc, argv);
     bool headless = !opt.screenshot.empty();
-    if (headless) opt.demo = true;
+    if (headless && !opt.engine) opt.demo = true;
     log::set_stderr(true);
 
     // Single instance: forward arguments to the running app and exit.
@@ -254,7 +266,11 @@ int main(int argc, char** argv) {
         client = std::move(d);
     } else {
         std::string err;
-        client = app::make_engine_client(app::state_dir(), err);
+        if (!opt.state.empty() || !opt.download_dir.empty())
+            client = engine::make_session_client(opt.state.empty() ? app::state_dir() : opt.state,
+                                                 opt.download_dir.empty() ? app::default_download_dir() : opt.download_dir, err);
+        else
+            client = app::make_engine_client(app::state_dir(), err);
         if (!client) {
             std::fprintf(stderr, "Monsoon couldn't start its engine: %s\n", err.c_str());
             SDL_Quit();
@@ -339,7 +355,23 @@ int main(int argc, char** argv) {
     else if (opt.tab == "files") application.set_tab(app::InspectorTab::files);
     if (opt.settings) application.open_settings();
     if (opt.add) application.open_add_dialog("magnet:?xt=urn:btih:c9e15763f722f23e98a29decdfae341b98d53056&dn=Cosmos+Laundromat");
-    if (!opt.inputs.empty()) application.open_inputs(opt.inputs);
+    if (headless && opt.engine) {
+        // Test captures: apply the rate cap and add inputs directly.
+        auto st = client->settings();
+        if (!opt.download_dir.empty()) st.download_dir = opt.download_dir;
+        st.down_limit = opt.limit_kbps * 1024;
+        client->apply_settings(st);
+        for (const auto& in : opt.inputs) {
+            engine::AddRequest req;
+            req.source = in;
+            client->add(req);
+        }
+        if (opt.select >= 0) {
+            // Selection happens once rows exist (below).
+        }
+    } else if (!opt.inputs.empty()) {
+        application.open_inputs(opt.inputs);
+    }
 
     if (!headless) {
         style_native_titlebar(window, application.dark(), application.dark() ? ui::Theme::make_dark().c.bg : ui::Theme::make_light().c.bg);
@@ -500,6 +532,12 @@ int main(int argc, char** argv) {
             SDL_Rect area{static_cast<int>(r.x * scale / density), static_cast<int>(r.y * scale / density),
                           static_cast<int>(r.w * scale / density) + 1, static_cast<int>(r.h * scale / density)};
             SDL_SetTextInputArea(window, &area, 0);
+        }
+        if (headless && opt.engine && opt.select >= 0 && frame == 2) application.select_index(opt.select);
+        if (headless && opt.engine && t < opt.wait) {
+            if (opt.select >= 0 && frame % 30 == 0) application.select_index(opt.select);
+            SDL_Delay(30);
+            continue;
         }
         if (headless && frame >= opt.frames) {
             if (win.renderer->capture_png(opt.screenshot)) std::printf("wrote %s (%dx%d)\n", opt.screenshot.c_str(), ps.w, ps.h);

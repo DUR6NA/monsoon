@@ -155,7 +155,7 @@ void App::draw_sidebar(Rect r) {
     p.text(brand.inset({38, 0, 0, 0}), "Monsoon", TextStyle{25, FontWeight::regular, FontFamily::serif, -0.2f}, c.text);
     in.cut_top(34);
 
-    auto nav = [&](std::string_view id, Icon icon, std::string_view label, bool sel, auto on_click) {
+    auto nav = [&](std::string_view id, Icon icon, std::string_view label, bool sel, int count, bool warn, auto on_click) {
         Rect row = in.cut_top(34);
         in.cut_top(2);
         u64 nid = ui_.id(id);
@@ -165,12 +165,46 @@ void App::draw_sidebar(Rect r) {
         else if (hov > 0.01f) p.fill(row, c.surface4.fade(hov * 0.45f), ui_.m().radius_sm);
         Color fg = sel ? c.text : Color::mix(c.text_muted, c.text, hov);
         p.icon(icon, {row.x + 10, row.center().y - 8, 16, 16}, fg, 1.8f);
-        p.text(row.inset({36, 0, 8, 0}), label, t.body_medium, fg);
+        p.text(row.inset({36, 0, 40, 0}), label, t.body_medium, fg);
+        if (count > 0) {
+            std::string n = std::to_string(count);
+            if (warn) {
+                float bw = p.text_width(n, t.caption) + 10;
+                Rect b{row.right() - 10 - bw, row.center().y - 9, bw, 18};
+                p.fill(b, c.warning.with_alpha(0.16f), ui_.m().radius_sm);
+                p.text(b, n, t.caption, c.warning, {HAlign::center});
+            } else {
+                p.text(row.inset({0, 0, 12, 0}), n, t.small, c.text_faint, {HAlign::right});
+            }
+        }
         if (it.hovered) ui_.set_cursor(Cursor::hand);
         if (it.clicked) on_click();
     };
-    nav("nav-torrents", Icon::layers, "Torrents", page_ == Page::torrents, [&] { page_ = Page::torrents; });
-    nav("nav-settings", Icon::sliders, "Settings", page_ == Page::settings, [&] { page_ = Page::settings; });
+    auto count = [&](Filter f) {
+        int n = 0;
+        if (snap_)
+            for (const auto& row : snap_->torrents) n += matches_filter(row, f) ? 1 : 0;
+        return n;
+    };
+    struct F {
+        Filter f;
+        Icon icon;
+        const char* label;
+    };
+    static const F filters[] = {{Filter::all, Icon::layers, "All torrents"},     {Filter::downloading, Icon::arrow_down, "Downloading"},
+                                {Filter::seeding, Icon::seed, "Seeding"},        {Filter::completed, Icon::check_circle, "Completed"},
+                                {Filter::paused, Icon::pause, "Paused"},         {Filter::attention, Icon::stethoscope, "Needs attention"}};
+    for (const auto& f : filters) {
+        bool sel = page_ == Page::torrents && filter_ == f.f;
+        nav(std::string("nav-f") + std::to_string(static_cast<int>(f.f)), f.icon, f.label, sel, count(f.f), f.f == Filter::attention, [&] {
+            filter_ = f.f;
+            page_ = Page::torrents;
+        });
+    }
+    in.cut_top(14);
+    p.hline(in.x, in.right(), in.y, c.border);
+    in.cut_top(14);
+    nav("nav-settings", Icon::sliders, "Settings", page_ == Page::settings, 0, false, [&] { page_ = Page::settings; });
 
     // Bottom: connection status in words.
     Rect bottom = in.cut_bottom(100);
@@ -204,32 +238,32 @@ void App::draw_sidebar(Rect r) {
 // Home: headline, live throughput, tabs, list, detail sheet.
 // ---------------------------------------------------------------------------
 void App::draw_home(Rect r) {
+    // The detail sheet takes its own column so it never hides the newest data.
+    const TorrentRow* sel = selected_row();
+    float sheet_target = sel ? std::clamp(r.w * 0.42f, 440.f, 600.f) : 0.f;
+    float sheet_w = ui_.anim().animate(ui_.id("sheet-width"), sheet_target, 18.f);
+    Rect sheet_area = r.cut_right(sheet_w);
     Rect content = r.inset({44, 30, 44, 30});
     draw_hero(content.cut_top(246));
     content.cut_top(22);
 
     Rect bar = content.cut_top(30);
-    std::vector<std::string> labels = {"All", "Downloading", "Seeding", "Completed", "Paused", "Needs attention"};
-    std::vector<std::string> counts(labels.size());
-    if (snap_) {
-        for (int f = 0; f < 6; ++f) {
-            int n = 0;
-            for (const auto& row : snap_->torrents) n += matches_filter(row, static_cast<Filter>(f)) ? 1 : 0;
-            counts[static_cast<size_t>(f)] = n ? std::to_string(n) : std::string();
-        }
+    {
+        static const char* titles[] = {"All torrents", "Downloading", "Seeding", "Completed", "Paused", "Needs attention"};
+        int n = static_cast<int>(visible_rows().size());
+        std::string label = std::format("{}  \u00b7  {}", titles[static_cast<int>(filter_)], n);
+        ui_.p().text(bar, label, ui_.type().body_medium, ui_.c().text_muted);
     }
-    int fi = static_cast<int>(filter_);
-    ui_.pills(ui_.id("filters"), bar, fi, labels, counts);
-    filter_ = static_cast<Filter>(fi);
     {
         static const char* sort_names[] = {"Queue order", "Name", "Progress", "Download speed", "Upload speed", "Time left", "Size", "Date added"};
         std::string label = sort_names[static_cast<int>(sort_)];
         float tw = ui_.p().text_width(label, ui_.type().body);
-        Rect tr = bar.right_part(tw + 20);
+        Rect tr = bar.right_part(tw + 40);
         u64 sid = ui_.id("sort-btn");
         auto it = ui_.interact(sid, tr);
         Color fg = it.hovered ? ui_.c().text : ui_.c().text_muted;
-        ui_.p().text(tr, label, ui_.type().body, fg);
+        ui_.p().icon(Icon::sort, {tr.x, tr.center().y - 7, 14, 14}, fg, 1.8f);
+        ui_.p().text(tr.inset({20, 0, 0, 0}), label, ui_.type().body, fg);
         ui_.p().icon(Icon::chevron_down, {tr.right() - 14, tr.center().y - 7, 14, 14}, fg, 1.9f);
         if (it.hovered) ui_.set_cursor(Cursor::hand);
         if (it.clicked) ui_.open_popup(ui_.id("sort-menu"));
@@ -250,7 +284,7 @@ void App::draw_home(Rect r) {
     content.cut_top(8);
     draw_list(content);
 
-    if (const TorrentRow* sel = selected_row()) draw_sheet(r, *sel);
+    if (sel && sheet_area.w > 1) draw_sheet(sheet_area, *sel);
 }
 
 void App::draw_hero(Rect r) {
@@ -271,10 +305,16 @@ void App::draw_hero(Rect r) {
     else if (downloading > 0) headline = "Everything's flowing.";
     else headline = "All caught up.";
 
-    // Actions, top right: [Slow mode] [search] [Add torrent]
+    // Actions, top right: [Slow mode] [search] [Add torrent]; icons only when narrow.
+    bool compact = r.w < 860;
     Rect top = r.top(40);
-    Rect add = top.cut_right(146);
-    if (ui_.button(ui_.id("add"), add, "Add torrent", ButtonKind::primary, Icon::plus)) open_add_dialog({});
+    Rect add = top.cut_right(compact ? 40.f : 146.f);
+    if (compact) {
+        p.fill(add, c.ink, ui_.m().radius_md);
+        if (ui_.icon_button(ui_.id("add-c"), add, Icon::plus, "Add torrent (Ctrl+N)", false, c.on_ink)) open_add_dialog({});
+    } else if (ui_.button(ui_.id("add"), add, "Add torrent", ButtonKind::primary, Icon::plus)) {
+        open_add_dialog({});
+    }
     top.cut_right(8);
     u64 search_id = ui_.id("search");
     bool searching = search_open_ || !search_.text.empty() || ui_.is_focused(search_id);
@@ -295,7 +335,7 @@ void App::draw_hero(Rect r) {
     }
     top.cut_right(8);
     bool alt = snap_ && snap_->alt_speed;
-    Rect slow = top.cut_right(118);
+    Rect slow = top.cut_right(compact ? 40.f : 118.f);
     {
         u64 sid = ui_.id("slowmode");
         auto it = ui_.interact(sid, slow);
@@ -303,8 +343,12 @@ void App::draw_hero(Rect r) {
         Color bg = alt ? c.ink : (h > 0 ? c.surface3.fade(h) : Color::transparent());
         Color fg = alt ? c.on_ink : c.text_muted;
         p.fill_border(slow, bg, ui_.m().radius_md, 1, alt ? c.ink : c.border_strong);
-        p.icon(Icon::gauge, {slow.x + 13, slow.center().y - 8, 16, 16}, fg, 1.8f);
-        p.text(slow.inset({37, 0, 8, 0}), "Slow mode", t.body_medium, fg);
+        if (compact) {
+            p.icon(Icon::gauge, slow.center_box(16, 16), fg, 1.8f);
+        } else {
+            p.icon(Icon::gauge, {slow.x + 13, slow.center().y - 8, 16, 16}, fg, 1.8f);
+            p.text(slow.inset({37, 0, 8, 0}), "Slow mode", t.body_medium, fg);
+        }
         if (it.hovered) ui_.set_cursor(Cursor::hand);
         ui_.tooltip(sid, slow, alt ? "Slow mode is on: speeds are capped so the rest of your internet stays snappy."
                                    : "Cap speeds for a while so calls, games and browsing stay snappy.");
@@ -312,7 +356,10 @@ void App::draw_hero(Rect r) {
     }
 
     // Headline + one line of context.
-    p.text({r.x, r.y - 2, r.w - 540, 52}, headline, t.display, c.text, {HAlign::left, VAlign::center});
+    float controls_w = r.right() - top.right() + 24;
+    TextStyle head = t.display;
+    if (p.text_width(headline, head) > r.w - controls_w) head.size = 32;
+    p.text({r.x, r.y - 2, r.w - controls_w, 52}, headline, head, c.text, {HAlign::left, VAlign::center});
     std::string sub;
     if (snap_ && !snap_->torrents.empty()) {
         std::vector<std::string> parts;
