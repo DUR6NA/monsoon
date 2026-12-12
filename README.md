@@ -165,3 +165,18 @@ a window; stop it with Ctrl+C, SIGTERM or `monsoon --quit`.
 settings, single-instance lock and agent channel, alongside the normal one.
 Point agents at it with `monsoon mcp --state DIR`, and stop it with
 `monsoon --quit --state DIR`.
+
+## License
+
+Monsoon is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. See [LICENSE](LICENSE).
+
+In short: you may use, study, change and share Monsoon, but if you distribute
+it or anything built from it, you must release the complete source of that
+version under the same license.
+
+The bundled fonts in [assets/fonts](assets/fonts) (Inter, JetBrains Mono and
+Instrument Serif) are licensed separately under the SIL Open Font License 1.1;
+their license texts are next to the font files.

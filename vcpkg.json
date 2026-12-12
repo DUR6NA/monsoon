@@ -2,6 +2,7 @@
   "name": "monsoon",
   "version-string": "0.1.0",
   "description": "Native BitTorrent client with its own engine",
+  "license": "GPL-3.0-or-later",
   "builtin-baseline": "8164bf29f679ce5a5622d8dc266b2ce53c9520d1",
   "dependencies": [
     {
