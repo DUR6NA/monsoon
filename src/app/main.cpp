@@ -5,8 +5,9 @@
 //   monsoon --screenshot out.png [--size 1360x860] [--scale 1] [--theme light|dark]
 //           [--select N] [--tab overview|health|peers|trackers|files] [--filter all|downloading|...]
 //           [--settings] [--add] [--frames N] [--backend auto|gpu|gl]
-//   monsoon mcp                            MCP server on stdio for AI agents (bridges to the
+//   monsoon mcp [--state DIR]              MCP server on stdio for AI agents (bridges to the
 //                                          running app, starting it minimized if needed)
+//   --state DIR                            separate profile: own state, own instance and agent channel
 //   monsoon --headless                     engine + agent channel, no window (servers)
 //   monsoon --minimized                    start with the window minimized
 //   monsoon --quit                         ask the running Monsoon to exit
@@ -257,11 +258,17 @@ struct AgentChannel {
     }
 };
 
-// `monsoon mcp`: newline-delimited JSON-RPC between stdio and the app.
-int run_mcp_bridge() {
-    auto connect = []() -> std::unique_ptr<app::ControlConnection> {
+// `monsoon mcp [--state DIR]`: newline-delimited JSON-RPC between stdio and the app.
+int run_mcp_bridge(int argc, char** argv) {
+    std::vector<std::string> launch{app::has_display() ? "--minimized" : "--headless"};
+    for (int i = 2; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--state") == 0) {
+            app::set_instance_profile(argv[i + 1]);
+            launch.insert(launch.end(), {"--state", argv[i + 1]});
+        }
+    auto connect = [&launch]() -> std::unique_ptr<app::ControlConnection> {
         if (auto c = app::ControlConnection::connect()) return c;
-        if (!app::spawn_detached(app::executable_path(), {app::has_display() ? "--minimized" : "--headless"})) return nullptr;
+        if (!app::spawn_detached(app::executable_path(), launch)) return nullptr;
         for (int i = 0; i < 200; ++i) {  // the engine takes a moment to load
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             if (auto c = app::ControlConnection::connect()) return c;
@@ -375,8 +382,9 @@ int run_service(const Options& opt) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc >= 2 && std::strcmp(argv[1], "mcp") == 0) return run_mcp_bridge();
+    if (argc >= 2 && std::strcmp(argv[1], "mcp") == 0) return run_mcp_bridge(argc, argv);
     Options opt = parse_args(argc, argv);
+    app::set_instance_profile(opt.state);  // --state DIR runs as its own instance
     if (opt.quit) {
         // Nothing running means nothing to do; otherwise the instance receives --quit.
         app::SingleInstance::acquire({"--quit"}, nullptr);

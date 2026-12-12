@@ -12,7 +12,12 @@
 
 namespace mn::app {
 
-// Ensures one running Monsoon per user. The first instance becomes the server
+// Instances that use a different state directory (--state DIR) are separate
+// profiles: their own single-instance lock and agent channel, so several can
+// run side by side. Call before SingleInstance/ControlServer/ControlConnection.
+void set_instance_profile(const std::string& state_dir);
+
+// Ensures one running Monsoon per user (and profile). The first instance becomes the server
 // and receives the command-line arguments (magnets, .torrent paths) of later
 // launches; later instances forward their arguments and should exit.
 class SingleInstance {

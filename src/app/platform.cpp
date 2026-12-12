@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <list>
 #include <mutex>
 #include <thread>
@@ -37,6 +38,27 @@ extern char** environ;
 namespace mn::app {
 
 namespace {
+
+std::string g_profile;  // "" for the default state directory, else "-<hash>"
+
+std::string normalized_dir(const std::string& dir) {
+    std::error_code ec;
+    auto p = std::filesystem::weakly_canonical(fs::to_path(dir), ec);
+    if (ec) p = fs::to_path(dir);
+    std::string s = fs::to_utf8(p.lexically_normal());
+    while (s.size() > 1 && (s.back() == '/' || s.back() == '\\')) s.pop_back();
+#ifdef _WIN32
+    for (char& c : s) {
+        if (c == '\\') c = '/';
+        else if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+#endif
+    return s;
+}
+
+#ifdef _WIN32
+std::wstring profile_w() { return std::wstring(g_profile.begin(), g_profile.end()); }  // ASCII
+#endif
 // Messages are "arg\0arg\0...\0\0" in UTF-8.
 std::string pack_args(const std::vector<std::string>& args) {
     std::string out;
@@ -106,7 +128,7 @@ std::unique_ptr<SingleInstance> SingleInstance::acquire(const std::vector<std::s
     wchar_t user[256];
     DWORD ulen = 256;
     if (!GetUserNameW(user, &ulen)) wcscpy_s(user, L"user");
-    std::wstring suffix = std::wstring(L"Monsoon-") + user;
+    std::wstring suffix = std::wstring(L"Monsoon-") + user + profile_w();
     auto impl = std::make_unique<Impl>();
     impl->pipe_name = L"\\\\.\\pipe\\" + suffix;
     impl->mutex = CreateMutexW(nullptr, TRUE, (L"Local\\" + suffix).c_str());
@@ -182,7 +204,7 @@ struct SingleInstance::Impl {
 static sockaddr_un instance_addr(socklen_t& len) {
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
-    std::string name = "monsoon-" + std::to_string(getuid());
+    std::string name = "monsoon-" + std::to_string(getuid()) + g_profile;
     a.sun_path[0] = '\0';  // abstract namespace: no file, auto-cleaned
     std::memcpy(a.sun_path + 1, name.data(), name.size());
     len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
@@ -251,7 +273,7 @@ std::wstring control_pipe_name() {
     wchar_t user[256];
     DWORD ulen = 256;
     if (!GetUserNameW(user, &ulen)) wcscpy_s(user, L"user");
-    return std::wstring(L"\\\\.\\pipe\\Monsoon-") + user + L"-control";
+    return std::wstring(L"\\\\.\\pipe\\Monsoon-") + user + profile_w() + L"-control";
 }
 
 std::vector<unsigned char> token_user(HANDLE process) {
@@ -583,7 +605,7 @@ namespace {
 sockaddr_un control_addr(socklen_t& len) {
     sockaddr_un a{};
     a.sun_family = AF_UNIX;
-    std::string name = "monsoon-control-" + std::to_string(getuid());
+    std::string name = "monsoon-control-" + std::to_string(getuid()) + g_profile;
     a.sun_path[0] = '\0';
     std::memcpy(a.sun_path + 1, name.data(), name.size());
     len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + name.size());
@@ -1013,6 +1035,16 @@ std::string default_download_dir() {
     }
     const char* home = SDL_GetUserFolder(SDL_FOLDER_HOME);
     return home ? fs::join(home, "Downloads") : std::string(".");
+}
+
+void set_instance_profile(const std::string& dir) {
+    g_profile.clear();
+    if (dir.empty()) return;
+    std::string n = normalized_dir(dir);
+    if (n == normalized_dir(state_dir())) return;
+    u64 h = 1469598103934665603ull;  // FNV-1a
+    for (unsigned char c : n) h = (h ^ c) * 1099511628211ull;
+    g_profile = std::format("-{:012x}", h & 0xFFFFFFFFFFFFull);
 }
 
 std::string state_dir() {
