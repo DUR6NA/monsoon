@@ -13,8 +13,10 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "engine/transport.hpp"
 #include "engine/client.hpp"
 #include "engine/ip_filter.hpp"
 #include "engine/magnet.hpp"
@@ -43,6 +45,10 @@ class PortMapper;
 }  // namespace mn::tracker
 namespace mn::storage {
 class DiskIo;
+}
+
+namespace mn::utp {
+class Stream;
 }
 
 namespace mn::engine {
@@ -148,6 +154,11 @@ private:
     void close_network();
     void on_udp(const Endpoint& from, ByteSpan data, bool v6);
     void accept_next(net::TcpListener* l);
+    void connect_tcp(const TorrentId& tid, const Endpoint& ep, PeerSource source, bool encrypt);
+    void connect_utp(const TorrentId& tid, const Endpoint& ep, PeerSource source, bool encrypt);
+    void on_utp_accept(std::shared_ptr<utp::Stream> s);
+    void request_utp_flush();
+    UtpHooks utp_hooks();
     void manage_queue();
     void publish_snapshot();
     void request_publish();
@@ -206,6 +217,9 @@ private:
     // Outgoing connects in flight, so shutdown can abort them (their callbacks own the sockets).
     std::unordered_map<u64, std::weak_ptr<std::unique_ptr<net::TcpSocket>>> connecting_;
     u64 next_connect_ = 0;
+    std::unordered_map<u64, std::shared_ptr<utp::Stream>> utp_connecting_;  // uTP SYNs in flight
+    std::unordered_set<Endpoint> no_utp_;  // peers whose uTP connect failed: use TCP
+    bool utp_flush_pending_ = false;
     u64 peer_key_ = 0;
     bool queue_dirty_ = true;
     mutable std::mutex ids_mu_;

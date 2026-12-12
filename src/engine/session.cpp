@@ -29,6 +29,7 @@
 #include "net/tcp.hpp"
 #include "net/udp.hpp"
 #include "storage/disk_io.hpp"
+#include "utp/utp.hpp"
 #include "tracker/lsd.hpp"
 #include "tracker/portmap.hpp"
 #include "tracker/tracker_manager.hpp"
@@ -73,6 +74,7 @@ struct Session::Impl final : public tracker::TrackerIo, public tracker::PortMapI
     std::unique_ptr<tracker::UdpTrackerClient> udp_tracker;
     std::unique_ptr<tracker::Lsd> lsd;
     std::unique_ptr<tracker::PortMapper> portmap;
+    std::unique_ptr<utp::Context> utp4, utp6;  // share the main UDP sockets
     std::optional<IpAddress> gateway;
     u64 tick_timer = 0, fast_timer = 0;
 
@@ -192,8 +194,14 @@ Session::~Session() {
                 for (auto& [cid, w] : connecting_)
                     if (auto s = w.lock(); s && *s) (*s)->close();  // aborts the connect, freeing its callback
                 connecting_.clear();
+                for (auto& [cid, s] : utp_connecting_) s->reset();
+                utp_connecting_.clear();
                 pending_.clear();
                 torrents_.clear();
+                if (impl_->utp4) impl_->utp4->flush(now());  // FINs from the peers just closed
+                if (impl_->utp6) impl_->utp6->flush(now());
+                impl_->utp4.reset();
+                impl_->utp6.reset();
                 impl_->dht4.reset();
                 impl_->dht6.reset();
                 impl_->lsd.reset();
@@ -306,6 +314,27 @@ void Session::open_network() {
     MN_INFO("session", "listening on port {} (tcp {}{}, udp {}{})", listen_port_, impl_->listen4 ? "v4" : "", impl_->listen6 ? "+v6" : "",
             impl_->udp4 ? "v4" : "", impl_->udp6 ? "+v6" : "");
 
+    // uTP shares the main sockets too.
+    {
+        utp::Config uc;
+        uc.max_streams = 1024;
+        if (impl_->udp4) {
+            impl_->utp4 = std::make_unique<utp::Context>([this](const Endpoint& to, ByteSpan p) {
+                if (impl_->udp4) impl_->udp4->send_to(to, p);
+            }, uc);
+            impl_->utp4->set_accept_handler([this](std::shared_ptr<utp::Stream> s) { on_utp_accept(std::move(s)); });
+            impl_->utp4->set_accepting(settings_.enable_utp);
+        }
+        if (impl_->udp6) {
+            uc.min_packet_size = 1232 - 8;  // IPv6 minimum MTU minus headers
+            impl_->utp6 = std::make_unique<utp::Context>([this](const Endpoint& to, ByteSpan p) {
+                if (impl_->udp6) impl_->udp6->send_to(to, p);
+            }, uc);
+            impl_->utp6->set_accept_handler([this](std::shared_ptr<utp::Stream> s) { on_utp_accept(std::move(s)); });
+            impl_->utp6->set_accepting(settings_.enable_utp);
+        }
+    }
+
     // UDP trackers share the main sockets.
     impl_->udp_tracker = std::make_unique<tracker::UdpTrackerClient>([this](const Endpoint& to, ByteSpan p) {
         if (to.is_v4() && impl_->udp4) impl_->udp4->send_to(to, p);
@@ -397,6 +426,14 @@ void Session::close_network() {
     impl_->lsd.reset();
     impl_->lsd_sock.reset();
     impl_->udp_tracker.reset();
+    // uTP streams die with their context: end those peers first.
+    for (auto& [id, t] : torrents_) t->drop_utp_peers();
+    pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [](const auto& p) { return p->is_utp(); }), pending_.end());
+    for (auto& [cid, s] : utp_connecting_) s->reset();
+    half_open_ -= static_cast<int>(utp_connecting_.size());
+    utp_connecting_.clear();
+    impl_->utp4.reset();
+    impl_->utp6.reset();
     impl_->udp4.reset();
     impl_->udp6.reset();
     impl_->ssdp_sock.reset();
@@ -416,7 +453,51 @@ void Session::on_udp(const Endpoint& from, ByteSpan data, bool v6) {
     if (!v6 && impl_->portmap && from.port == 5351 && impl_->gateway && from.addr == *impl_->gateway &&
         impl_->portmap->on_natpmp_packet(from, data, t))
         return;
-    // uTP packets will be handled here.
+    if (utp::Context::looks_like_utp(data)) {
+        Endpoint src = v6 && from.addr.is_v4_mapped() ? Endpoint(from.addr.unmapped(), from.port) : from;
+        utp::Context* ctx = v6 ? impl_->utp6.get() : impl_->utp4.get();
+        if (ctx && ctx->on_packet(src, data, t)) request_utp_flush();
+    }
+}
+
+void Session::request_utp_flush() {
+    if (utp_flush_pending_) return;
+    utp_flush_pending_ = true;
+    // Runs after the current batch of datagrams, so acks and data coalesce.
+    loop_->post([this, alive = alive_] {
+        if (!*alive) return;
+        utp_flush_pending_ = false;
+        TimePoint t = now();
+        if (impl_->utp4) impl_->utp4->flush(t);
+        if (impl_->utp6) impl_->utp6->flush(t);
+    });
+}
+
+UtpHooks Session::utp_hooks() {
+    UtpHooks h;
+    auto alive = alive_;
+    h.request_flush = [this, alive] {
+        if (*alive) request_utp_flush();
+    };
+    h.post = [this, alive](std::function<void()> fn) {
+        if (*alive) loop_->post(std::move(fn));
+    };
+    return h;
+}
+
+void Session::on_utp_accept(std::shared_ptr<utp::Stream> s) {
+    Endpoint ep = s->remote();
+    if (!settings_.enable_utp || ip_blocked(ep.addr) || pending_.size() >= 200 || vpn_down_) {
+        s->reset();
+        return;
+    }
+    Peer::Options o;
+    o.outgoing = false;
+    o.source = PeerSource::incoming;
+    auto p = std::make_unique<Peer>(*this, nullptr, make_utp_transport(std::move(s), ep, utp_hooks()), ep, o);
+    Peer* raw = p.get();
+    pending_.push_back(std::move(p));
+    raw->start();
 }
 
 void Session::accept_next(net::TcpListener* l) {
@@ -493,16 +574,74 @@ bool Session::connections_full() const {
 
 bool Session::can_connect() const { return !vpn_down_ && half_open_ < kMaxHalfOpen && !connections_full(); }
 
-bool Session::connect_peer(Torrent& t, const Endpoint& ep, PeerSource source, bool utp, bool encrypt) {
-    (void)utp;
+bool Session::connect_peer(Torrent& t, const Endpoint& ep, PeerSource source, bool utp_hint, bool encrypt) {
+    (void)utp_hint;  // like libtorrent, assume uTP until a peer proves otherwise
     if (!can_connect() || ip_blocked(ep.addr)) return false;
     if (ep.is_v6() && !impl_->listen6 && !impl_->udp6) return false;
+    utp::Context* ctx = ep.is_v4() ? impl_->utp4.get() : impl_->utp6.get();
+    bool use_utp = ctx && settings_.enable_utp && !no_utp_.contains(ep);  // UDP is bound to the chosen interface too
+    if (!use_utp && !settings_.enable_tcp) return false;
     ++half_open_;
+    if (use_utp) connect_utp(t.id(), ep, source, encrypt);
+    else connect_tcp(t.id(), ep, source, encrypt);
+    return true;
+}
+
+// uTP first; on failure the same attempt continues over TCP (half_open_ stays
+// counted until the attempt as a whole ends).
+void Session::connect_utp(const TorrentId& tid, const Endpoint& ep, PeerSource source, bool encrypt) {
+    utp::Context* ctx = ep.is_v4() ? impl_->utp4.get() : impl_->utp6.get();
+    u64 cid = ++next_connect_;
+    auto fallback = [this, tid, ep, source, encrypt](Error e) {
+        if (no_utp_.size() > 20000) no_utp_.clear();
+        no_utp_.insert(ep);
+        Torrent* tt = find(tid);
+        if (settings_.enable_tcp && tt && tt->active() && !vpn_down_) {
+            connect_tcp(tid, ep, source, encrypt);
+            return;
+        }
+        --half_open_;
+        if (tt) tt->on_connect_failed(ep, fail_reason(e));
+    };
+    auto stream = ctx->connect(ep, now(), [this, cid, tid, ep, source, encrypt, fallback, alive = alive_](Error e) {
+        if (!*alive) return;
+        auto it = utp_connecting_.find(cid);
+        if (it == utp_connecting_.end()) return;  // aborted
+        std::shared_ptr<utp::Stream> s = std::move(it->second);
+        utp_connecting_.erase(it);
+        if (e) {
+            fallback(e);
+            return;
+        }
+        --half_open_;
+        Torrent* tt = find(tid);
+        if (!tt || !tt->active()) {
+            s->reset();
+            return;
+        }
+        Peer::Options o;
+        o.outgoing = true;
+        o.encrypt = encrypt;
+        o.source = source;
+        auto p = std::make_unique<Peer>(*this, tt, make_utp_transport(std::move(s), ep, utp_hooks()), ep, o);
+        Peer* pr = tt->adopt(std::move(p));
+        pr->start();
+        request_utp_flush();
+    });
+    if (!stream) {  // stream limit reached
+        loop_->post([fallback, alive = alive_] {
+            if (*alive) fallback(Error(Errc::other, "uTP stream limit"));
+        });
+        return;
+    }
+    utp_connecting_[cid] = std::move(stream);
+}
+
+void Session::connect_tcp(const TorrentId& tid, const Endpoint& ep, PeerSource source, bool encrypt) {
     auto sock = std::make_unique<net::TcpSocket>(*loop_);
     net::TcpSocket* raw = sock.get();
     net::ConnectOptions co;
     if (!settings_.bind_interface.empty()) co.bind_interface = settings_.bind_interface;
-    TorrentId tid = t.id();
     auto shared = std::make_shared<std::unique_ptr<net::TcpSocket>>(std::move(sock));
     auto done = std::make_shared<bool>(false);
     u64 cid = ++next_connect_;
@@ -540,7 +679,6 @@ bool Session::connect_peer(Torrent& t, const Endpoint& ep, PeerSource source, bo
         Peer* pr = tt->adopt(std::move(p));
         pr->start();
     }, co);
-    return true;
 }
 
 void Session::add_dht_node(const Endpoint& ep) {
@@ -620,6 +758,8 @@ void Session::fast_tick() {
     last_fast_ = t;
     down_lim_.tick(dt);
     up_lim_.tick(dt);
+    if (impl_->utp4) impl_->utp4->tick(t);
+    if (impl_->utp6) impl_->utp6->tick(t);
     impl_->fast_timer = loop_->add_timer(std::chrono::milliseconds(50), [this] { fast_tick(); });
 }
 
@@ -1371,6 +1511,8 @@ void Session::apply_settings_on_loop(const Settings& s) {
     }
     down_lim_.set_limit(global_down_, effective_down_limit());
     up_lim_.set_limit(global_up_, effective_up_limit());
+    if (impl_->utp4) impl_->utp4->set_accepting(s.enable_utp);
+    if (impl_->utp6) impl_->utp6->set_accepting(s.enable_utp);
     bool reopen = old.listen_port != s.listen_port || old.enable_dht != s.enable_dht || old.enable_lsd != s.enable_lsd ||
                   old.port_mapping != s.port_mapping || old.bind_interface != s.bind_interface;
     if (reopen) {

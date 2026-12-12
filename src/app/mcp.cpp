@@ -407,9 +407,17 @@ Json McpServer::call_tool(const std::string& name, const Json& args, bool& tool_
             }
             j.set("trackers", std::move(trackers));
             j.set("peers_connected", static_cast<int>(d.peers.size()));
-            int sending = 0;
-            for (const auto& p : d.peers) sending += p.down_rate > 512 ? 1 : 0;
+            int sending = 0, utp = 0, encrypted = 0, incoming = 0;
+            for (const auto& p : d.peers) {
+                sending += p.down_rate > 512 ? 1 : 0;
+                utp += p.utp;
+                encrypted += p.encrypted;
+                incoming += p.incoming;
+            }
             j.set("peers_sending", sending);
+            j.set("peers_over_utp", utp);
+            j.set("peers_encrypted", encrypted);
+            j.set("peers_incoming", incoming);
             if (!d.safety.empty()) {
                 Json sf = Json::array();
                 for (const auto& n : d.safety) sf.push(n.title + ": " + n.detail);

@@ -15,6 +15,9 @@ namespace mn::net {
 class EventLoop;
 class TcpSocket;
 }  // namespace mn::net
+namespace mn::utp {
+class Stream;
+}
 
 namespace mn::engine {
 
@@ -40,5 +43,14 @@ public:
 
 // Wraps a connected TCP socket.
 std::unique_ptr<Transport> make_tcp_transport(std::unique_ptr<net::TcpSocket> socket, Endpoint remote);
+
+// What a uTP stream needs from its owner: writes made outside uTP callbacks go
+// out on the next Context::flush(), and notifications must not re-enter.
+struct UtpHooks {
+    std::function<void()> request_flush;                  // schedule Context::flush() soon
+    std::function<void(std::function<void()>)> post;      // run later on the network thread
+};
+// Wraps a connected uTP stream.
+std::unique_ptr<Transport> make_utp_transport(std::shared_ptr<utp::Stream> stream, Endpoint remote, UtpHooks hooks);
 
 }  // namespace mn::engine

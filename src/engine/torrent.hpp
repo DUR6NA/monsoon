@@ -127,6 +127,7 @@ public:
     void on_pex(Peer& p, const wire::PexMessage& m);
     void on_hash_message(Peer& p, const wire::Message& m);
     size_t num_peers() const;
+    void drop_utp_peers();  // the uTP context is going away (network change)
 
     // Snapshot & persistence
     TorrentRow row(TimePoint now) const;

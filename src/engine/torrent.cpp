@@ -599,6 +599,12 @@ void Torrent::set_error(std::string msg, bool disk) {
 // ---------------------------------------------------------------------------
 // Peers
 // ---------------------------------------------------------------------------
+void Torrent::drop_utp_peers() {
+    for (auto& [k, p] : peers_)
+        if (p->is_utp()) p->disconnect("network changed", FailReason::reset);
+    sweep_peers();
+}
+
 size_t Torrent::num_peers() const {
     size_t n = 0;
     for (const auto& [k, p] : peers_)
