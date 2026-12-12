@@ -131,6 +131,7 @@ void App::frame() {
     else if (page_ == Page::create) draw_create(r);
     else draw_home(r);
 
+    draw_row_menu();
     draw_add_dialog();
     draw_remove_dialog();
     handle_shortcuts();
@@ -448,19 +449,16 @@ void App::draw_row(const TorrentRow& tr, Rect r, bool selected, bool last) {
     const auto& c = ui_.c();
     const auto& t = ui_.type();
     u64 rid = ui_.id(tr.id.hex());
-    auto it = ui_.interact(rid, r);
-    float hov = ui_.anim().animate(rid ^ 7, it.hovered ? 1.f : 0.f, 20.f);
+    // Visual hover only. The row's own interact() runs after its buttons below:
+    // a press must reach a button (the child) before the row (the parent) claims
+    // it, or the Pause / More buttons could never be clicked.
+    bool hot = ui_.hovering(r) && (ui_.active() == 0 || ui_.active() == rid);
+    float hov = ui_.anim().animate(rid ^ 7, hot ? 1.f : 0.f, 20.f);
     if (selected) {
         p.fill(r, ui_.theme().dark ? c.surface2 : c.surface2);
         p.fill({r.x, r.y, 2, r.h}, c.ink);
     } else if (hov > 0.01f) {
         p.fill(r, c.surface2.fade(hov * 0.7f));
-    }
-    if (it.clicked) select(selected_ && *selected_ == tr.id ? std::optional<engine::TorrentId>() : std::optional<engine::TorrentId>(tr.id));
-    if (it.double_clicked && on_reveal) on_reveal(tr.save_path);
-    if (it.right_clicked) {
-        select(tr.id);
-        row_menu(tr, ui_.in().mouse);
     }
 
     Rect in = r.inset({18, 17, 16, 0});
@@ -484,7 +482,7 @@ void App::draw_row(const TorrentRow& tr, Rect r, bool selected, bool last) {
     else if (done) small = format_bytes(tr.size);
     else small = std::format("{} of {}", format_percent(tr.progress, false), format_bytes(tr.size));
     if (tr.activity == Activity::seeding) small = std::format("ratio {}  ·  {}", format_ratio(tr.ratio), format_bytes(tr.size));
-    bool show_actions = it.hovered || selected;
+    bool show_actions = hot || selected;
     float act = ui_.anim().animate(rid ^ 9, show_actions ? 1.f : 0.f, 26.f);
     if (act < 0.99f) {
         p.push_opacity(1.f - act);
@@ -505,6 +503,15 @@ void App::draw_row(const TorrentRow& tr, Rect r, bool selected, bool last) {
         p.pop_opacity();
     }
 
+    // The row itself takes clicks only after its buttons had their chance.
+    auto it = ui_.interact(rid, r);
+    if (it.clicked) select(selected_ && *selected_ == tr.id ? std::optional<engine::TorrentId>() : std::optional<engine::TorrentId>(tr.id));
+    if (it.double_clicked && on_reveal) on_reveal(tr.save_path);
+    if (it.right_clicked) {
+        select(tr.id);
+        row_menu(tr, ui_.in().mouse);
+    }
+
     // Hairline progress under the sentence.
     float frac = tr.activity == Activity::checking ? tr.check_progress : tr.progress;
     Rect line{text.x, r.bottom() - 15, r.right() - 16 - text.x, 2};
@@ -513,9 +520,26 @@ void App::draw_row(const TorrentRow& tr, Rect r, bool selected, bool last) {
     if (!last) p.hline(r.x, r.right(), r.bottom() - 0.5f, c.border);
 }
 
+// Opens the torrent menu (row ⋯, sheet ⋯, right-click). Menus are immediate
+// mode: draw_row_menu() re-issues it every frame while it stays open.
 void App::row_menu(const TorrentRow& t, Vec2 at) {
+    ui_.open_popup(ui_.id("row-menu"));
+    menu_target_ = t.id;
+    menu_at_ = at;
+}
+
+void App::draw_row_menu() {
     u64 mid = ui_.id("row-menu");
-    ui_.open_popup(mid);
+    const TorrentRow* row = nullptr;
+    if (ui_.popup_open(mid) && snap_ && menu_target_)
+        for (const auto& r : snap_->torrents)
+            if (r.id == *menu_target_) row = &r;
+    if (!row) {  // closed, or its torrent is gone
+        ui_.close_popup(mid);
+        menu_target_.reset();
+        return;
+    }
+    const TorrentRow& t = *row;
     engine::TorrentId id = t.id;
     bool paused = t.activity == Activity::paused;
     std::string path = t.save_path;
@@ -537,7 +561,7 @@ void App::row_menu(const TorrentRow& t, Vec2 at) {
                          remove_files_ = false;
                          ui_.open_modal(ui_.id("remove-dialog"));
                      }});
-    ui_.context_menu(mid, at, std::move(items));
+    ui_.context_menu(mid, menu_at_, std::move(items));
 }
 
 void App::draw_empty(Rect r) {

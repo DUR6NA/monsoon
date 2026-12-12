@@ -104,6 +104,7 @@ private:
     void draw_remove_dialog();
     void handle_shortcuts();
     void row_menu(const engine::TorrentRow& t, ui::Vec2 at);
+    void draw_row_menu();
 
     // Visual building blocks
     void status_dot(const engine::TorrentRow& t, ui::Vec2 center, float radius);
@@ -136,6 +137,8 @@ private:
     bool sort_desc_ = false;
     InspectorTab tab_ = InspectorTab::overview;
     std::optional<engine::TorrentId> selected_;
+    std::optional<engine::TorrentId> menu_target_;  // torrent the row menu is open for
+    ui::Vec2 menu_at_{};
     bool search_open_ = false;
     ui::TextEdit search_;
 

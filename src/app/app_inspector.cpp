@@ -20,10 +20,11 @@ void App::draw_sheet(Rect area, const TorrentRow& t) {
     const engine::TorrentDetail* d = (snap_ && snap_->focus && snap_->focus->id == t.id) ? &*snap_->focus : nullptr;
 
     // The column animates open (its width); content is laid out at full width
-    // and clipped, so text doesn't reflow while it slides.
+    // and clipped, so text doesn't reflow while it slides. No block_input():
+    // the sheet is not an overlay, so a blocker would also swallow the input of
+    // its own widgets (nothing is drawn underneath it).
     Rect sheet{area.x, area.y, std::max(area.w, 440.f), area.h};
     p.push_clip(area);
-    ui_.block_input(sheet);
     p.push_opacity(1.f);
     p.fill(sheet, c.surface2);
     p.vline(sheet.x, sheet.y, sheet.bottom(), c.border_strong);
