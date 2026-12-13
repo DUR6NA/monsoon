@@ -5,7 +5,8 @@ font renderer and its own GPU renderer. Written in C++20. The only third-party
 library is SDL3 (windowing, input, and the Direct3D 12 / Vulkan abstraction).
 
 Runs on **Windows x64, Windows ARM64, Linux x64 and Linux ARM64**, built and
-tested equally in CI.
+tested equally in CI. **[Download the latest release](https://github.com/DUR6NA/monsoon/releases/latest)**
+(Windows installer or portable zip, Linux tarball).
 
 ## What's different
 
@@ -104,6 +105,13 @@ with one click, per user and without admin rights:
 
 The app icon is `assets/monsoon.ico`, generated from the mark by the
 `monsoon-icon` target.
+
+### Releasing
+
+Bump `project(monsoon VERSION ...)` in `CMakeLists.txt`, optionally write
+`docs/releases/<version>.md`, then push a matching tag (`git tag v0.2.0 && git
+push origin v0.2.0`). CI builds all four targets and publishes them as a GitHub
+release with checksums. A tag like `v0.2.0-beta.1` makes a pre-release.
 
 ## Connecting an AI agent
 
