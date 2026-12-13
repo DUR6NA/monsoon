@@ -33,7 +33,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build cmake pkg-config autoconf automake libtool \
+          sudo apt-get install -y ninja-build cmake pkg-config autoconf autoconf-archive automake libtool \
             libx11-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrandr-dev libxss-dev \
             libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev \
             libdbus-1-dev libfribidi-dev libthai-dev libdecor-0-dev libvulkan-dev

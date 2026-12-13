@@ -70,9 +70,9 @@ with tests in `tests/<module>`.
 
 ## Building
 
-Requirements: CMake ≥ 3.25, a C++20 compiler (MSVC 2022, GCC 13, Clang 17) and
-[vcpkg](https://github.com/microsoft/vcpkg) for SDL3 (`VCPKG_ROOT` must point
-at it).
+Requirements: CMake ≥ 3.25, a C++20 compiler (MSVC 2022 or newer, GCC 13,
+Clang 17) and [vcpkg](https://github.com/microsoft/vcpkg) for SDL3
+(`VCPKG_ROOT` must point at it).
 
 ```sh
 # Windows
